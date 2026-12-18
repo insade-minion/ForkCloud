@@ -17,6 +17,7 @@ class Dav(http.server.BaseHTTPRequestHandler):
         for f in children:
             r=ET.SubElement(root,'{DAV:}response');href='/dav/'+u.quote(f.relative_to(self.server.root).as_posix(),safe='/');href=href.replace('/dav/.','/dav/');ET.SubElement(r,'{DAV:}href').text=href+('/' if f.is_dir() and not href.endswith('/') else '');ps=ET.SubElement(r,'{DAV:}propstat');prop=ET.SubElement(ps,'{DAV:}prop');rt=ET.SubElement(prop,'{DAV:}resourcetype');
             if f.is_dir():ET.SubElement(rt,'{DAV:}collection')
+            else:ET.SubElement(prop,'{DAV:}getcontentlength').text=str(f.stat().st_size)
             ET.SubElement(ps,'{DAV:}status').text='HTTP/1.1 200 OK'
         self.send(207,ET.tostring(root))
     def do_MKCOL(self):
@@ -49,4 +50,10 @@ with tempfile.TemporaryDirectory() as t:
     flags=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','libcurl','libxml-2.0','minizip'],text=True))
     subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Wpedantic',str(project/'source/core.cpp'),str(project/'tests/integration.cpp'),'-o',str(t/'test'),*flags],check=True)
     subprocess.run([str(t/'test'),str(t/'local'),f'https://localhost:{srv.server_port}/dav/',str(t/'cert.pem')],check=True)
+    if os.getenv('FC_TEST_FONT'):
+        sdl=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','sdl2'],text=True))
+        sources=[str(project/('source/'+s+'.cpp')) for s in ('app','core','ui','settings','vault')]
+        subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Wpedantic','-DFC_TEST','-I'+str(project/'tests/mock'),
+            *sources,str(project/'tests/ui.cpp'),'-o',str(t/'ui'),*flags,*sdl,'-lSDL2_ttf','-lcrypto'],check=True)
+        subprocess.run([str(t/'ui'),str(t/'prefs'),f'https://localhost:{srv.server_port}/dav/',str(t/'cert.pem'),os.environ['FC_TEST_FONT']],check=True)
     srv.shutdown()

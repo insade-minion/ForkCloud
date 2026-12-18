@@ -8,7 +8,7 @@ BUILD := build
 SOURCES := source
 APP_TITLE := Fork Cloud
 APP_AUTHOR := Fork Cloud Project
-APP_VERSION := 0.1.0
+APP_VERSION := 0.2.0
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 PKG := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
 # Use the portlibs' pkg-config data, not the host libraries.

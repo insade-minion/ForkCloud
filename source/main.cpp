@@ -1,67 +1,124 @@
 #include <switch.h>
-#include <SDL.h>
-#include <SDL_ttf.h>
 #include <curl/curl.h>
-#include <fstream>
-#include <iomanip>
-#include <memory>
-#include <algorithm>
-#include <functional>
 #include <cstdio>
-#include <cstring>
-#include "core.hpp"
-using namespace fc;
-static const S ROOT="sdmc:/switch/ForkCloud", CFG=ROOT+"/settings.txt", WORK=ROOT+"/work", REMOTE="ForkCloud";
-struct Config {S url="https://app.koofr.net/dav/Koofr/", email, password; bool remember=false; std::vector<Catalog> cats;};
-static Config cfg;
-static S connectedKey;
-static void save(){mkdirs(ROOT);S temp=CFG+".tmp",old=CFG+".old";std::ofstream f(temp,std::ios::trunc);f<<"FC1\n"<<std::quoted(cfg.url)<<' '<<std::quoted(cfg.email)<<' '<<cfg.remember<<' '<<std::quoted(cfg.remember?cfg.password:S{})<<'\n';for(auto&c:cfg.cats)f<<std::quoted(c.name)<<' '<<c.game<<' '<<std::quoted(c.path)<<'\n';f.close();if(!f)throw Error("Settings write failed");if(exists(old)&&std::remove(old.c_str()))throw Error("Settings backup removal failed");if(exists(CFG)&&rename(CFG.c_str(),old.c_str()))throw Error("Settings backup failed");if(rename(temp.c_str(),CFG.c_str())){rename(old.c_str(),CFG.c_str());throw Error("Settings install failed");}std::remove(old.c_str());}
-static void loadConfig(){std::ifstream f(exists(CFG)?CFG:CFG+".old");S magic;if(!(f>>magic)||magic!="FC1")return;Config c;if(!(f>>std::quoted(c.url)>>std::quoted(c.email)>>c.remember>>std::quoted(c.password)))return;Catalog a;while(f>>std::quoted(a.name)>>a.game>>std::quoted(a.path))if(safeName(a.name))c.cats.push_back(a);cfg=std::move(c);connectedKey=cfg.url+"\n"+cfg.email;}
-static bool keyboard(const S& title,S& val,bool secret=false){SwkbdConfig k{};if(R_FAILED(swkbdCreate(&k,0)))throw Error("Keyboard unavailable. Start hbmenu in title mode.");swkbdConfigMakePresetDefault(&k);swkbdConfigSetHeaderText(&k,title.c_str());swkbdConfigSetInitialText(&k,val.c_str());swkbdConfigSetStringLenMax(&k,secret?250:500);if(secret)swkbdConfigSetPasswordFlag(&k,true);char b[2048]{};Result r=swkbdShow(&k,b,sizeof b);swkbdClose(&k);if(R_FAILED(r))return false;val=b;return true;}
-struct RGB{Uint8 r,g,b;};static const RGB bg{16,19,27},panel{32,37,48},blue{35,58,86},green{32,61,53},white{235,241,250},muted{160,174,195},accent{129,181,255},yellow{234,196,120};
-static SDL_Window* win;static SDL_Renderer* ren;static TTF_Font *small,*normal,*large;static void color(RGB c){SDL_SetRenderDrawColor(ren,c.r,c.g,c.b,255);}static void rect(SDL_Rect r,RGB c){color(c);SDL_RenderFillRect(ren,&r);}static void rounded(SDL_Rect r,RGB c){int rad=12;rect({r.x+rad,r.y,r.w-2*rad,r.h},c);rect({r.x,r.y+rad,r.w,r.h-2*rad},c);color(c);for(int y=0;y<rad;y++){int x=0;while((rad-x)*(rad-x)+(rad-y)*(rad-y)>rad*rad)x++;SDL_RenderDrawLine(ren,r.x+x,r.y+y,r.x+r.w-1-x,r.y+y);SDL_RenderDrawLine(ren,r.x+x,r.y+r.h-1-y,r.x+r.w-1-x,r.y+r.h-1-y);}}
-static S shorten(S t,TTF_Font* f,int max){int w=0;TTF_SizeUTF8(f,t.c_str(),&w,nullptr);if(w<=max)return t;while(!t.empty()){size_t i=t.size()-1;while(i>0&&((unsigned char)t[i]&0xc0)==0x80)i--;t.resize(i);S s=t+"...";TTF_SizeUTF8(f,s.c_str(),&w,nullptr);if(w<=max)return s;}return "...";}
-static void text(int x,int y,S t,RGB c=white,TTF_Font* f=nullptr,int max=1120){if(!f)f=normal;t=shorten(t,f,max);if(t.empty())return;SDL_Color cc{c.r,c.g,c.b,255};SDL_Surface* s=TTF_RenderUTF8_Blended(f,t.c_str(),cc);if(!s)return;SDL_Texture* tx=SDL_CreateTextureFromSurface(ren,s);SDL_Rect dst{x,y,s->w,s->h};if(tx){SDL_RenderCopy(ren,tx,nullptr,&dst);SDL_DestroyTexture(tx);}SDL_FreeSurface(s);}
-static void cloudIcon(int x,int y,RGB c,bool up){color(c);SDL_RenderDrawLine(ren,x,y+34,x+50,y+34);SDL_RenderDrawLine(ren,x,y+34,x,y+20);SDL_RenderDrawLine(ren,x,y+20,x+10,y+11);SDL_RenderDrawLine(ren,x+10,y+11,x+18,y+11);SDL_RenderDrawLine(ren,x+18,y+11,x+25,y);SDL_RenderDrawLine(ren,x+25,y,x+36,y+4);SDL_RenderDrawLine(ren,x+36,y+4,x+40,y+15);SDL_RenderDrawLine(ren,x+40,y+15,x+50,y+20);SDL_RenderDrawLine(ren,x+50,y+20,x+50,y+34);SDL_RenderDrawLine(ren,x+25,y+10,x+25,y+55);int tip=up?10:55;int other=up?23:42;SDL_RenderDrawLine(ren,x+25,y+tip,x+13,y+other);SDL_RenderDrawLine(ren,x+25,y+tip,x+37,y+other);}
-struct Button{SDL_Rect r;S label,sub;RGB fill;std::function<void()> action;int icon=0;};static std::vector<Button> buttons;static int selected=0,offset=0;static S title="Fork Cloud",status;static bool dirty=true,quit=false;static std::unique_ptr<Dav> dav;static S page="login",catName,cloudSub,browser="sdmc:/",browserMode,browserReturn;static std::vector<Entry> entries;static bool newGame=true;static S newName;static std::function<void()> pending;static S prompt;static S confirmReturn;
-static Catalog& cat(){auto it=std::find_if(cfg.cats.begin(),cfg.cats.end(),[](auto&c){return c.name==catName;});if(it==cfg.cats.end())throw Error("Catalog not found");return *it;}
-static void go(S p){page=std::move(p);selected=offset=0;dirty=true;}
-static void add(int x,int y,int w,int h,S a,S b,std::function<void()> fn,RGB col=panel,int icon=0){buttons.push_back({{x,y,w,h},std::move(a),std::move(b),col,std::move(fn),icon});}
-static void row(int i,S a,S b,std::function<void()> f){add(52,151+i*70,1176,60,a,b,std::move(f));}
-static void drawFrame(S heading){rect({0,0,1280,720},bg);cloudIcon(48,22,accent,true);text(116,22,"Fork Cloud",white,large);text(116,69,heading,muted,small);text(1130,28,"v0.1",accent,normal);rect({52,105,1176,1},panel);}
-static void drawStatus(const S& s){drawFrame("Network operation / Please keep the app open");rounded({52,175,1176,220},panel);text(80,205,"Working...",accent,large);text(80,280,s,white,normal,1100);text(80,333,"Transfers may take time. Do not remove the SD card.",muted,small);SDL_RenderPresent(ren);}
-static void confirm(S p,std::function<void()> fn){prompt=p;pending=std::move(fn);confirmReturn=page;go("confirm");}
-static S remoteCat(){return join(REMOTE,catName);}
-static S remoteFiles(){return cloudSub.empty()?remoteCat():join(remoteCat(),cloudSub);}
-static void refreshHome(){auto list=dav->list(REMOTE);bool changed=false;for(auto&e:list){if(!e.dir)continue;S p=join(REMOTE,e.name);bool game=dav->present(join(p,"_game"));auto it=std::find_if(cfg.cats.begin(),cfg.cats.end(),[&](auto&c){return c.name==e.name;});if(it==cfg.cats.end()){cfg.cats.push_back({e.name,game,""});changed=true;}else if(it->game!=game){it->game=game;changed=true;}}cfg.cats.erase(std::remove_if(cfg.cats.begin(),cfg.cats.end(),[&](auto&c){bool missing=std::none_of(list.begin(),list.end(),[&](auto&e){return e.dir&&e.name==c.name;});changed|=missing;return missing;}),cfg.cats.end());if(changed)save();}
-static void connect(){if(cfg.email.empty()||cfg.password.empty())throw Error("Enter email and app password");auto d=std::make_unique<Dav>(cfg.url,cfg.email,cfg.password,"");d->mk(REMOTE);S key=cfg.url+"\n"+cfg.email;if(!connectedKey.empty()&&key!=connectedKey)cfg.cats.clear();connectedKey=key;dav=std::move(d);refreshHome();save();status="Connected";go("home");}
-static void refreshFiles(){entries=dav->list(remoteFiles());go("files");}
-static void openCat(S n){catName=n;cloudSub="";if(cat().game)go("game");else refreshFiles();}
-static void openBrowser(S mode){browserMode=mode;browserReturn=page;browser=cat().path.empty()?"sdmc:/":cat().path;if(!isDir(browser))browser="sdmc:/";entries=localList(browser);go("browser");}
-static S parent(S p){if(p=="sdmc:/")return p;auto i=p.find_last_of('/');return i<=5?"sdmc:/":p.substr(0,i);}
-static void chooseLocal(S p){if(browserMode=="path"){if(cat().game)validateGamePath(p);cat().path=p;save();go(browserReturn);if(page=="files")refreshFiles();status="Path saved";}else{if(isDir(p))return;S n=p.substr(p.find_last_of('/')+1);S dest=join(remoteFiles(),n);auto f=[p,dest](){S temp=dest+".fc_incoming_"+uniqueId();while(dav->present(temp))temp=dest+".fc_incoming_"+uniqueId();dav->put(temp,p);S old=dest+".fc_previous_"+uniqueId();bool had=dav->present(dest);if(had)dav->move(dest,old);try{dav->move(temp,dest);}catch(...){if(had){try{if(!dav->present(dest))dav->move(old,dest);}catch(...){}}throw;}if(had)dav->del(old);refreshFiles();status="Uploaded";};go("files");if(dav->present(dest))confirm("Replace cloud file "+n+"?",f);else f();}}
-static void dlFile(S name){if(cat().path.empty())throw Error("Choose a local folder first");S dst=join(cat().path,name),src=join(remoteFiles(),name);auto f=[src,dst](){mkdirs(cat().path);S temp=dst+".fc_part_"+uniqueId();while(exists(temp))temp=dst+".fc_part_"+uniqueId();dav->get(src,temp);if(isDir(dst)){std::remove(temp.c_str());throw Error("A local folder has this name");}S old=dst+".fc_previous_"+uniqueId();while(exists(old))old=dst+".fc_previous_"+uniqueId();bool had=exists(dst);if(had&&rename(dst.c_str(),old.c_str())){std::remove(temp.c_str());throw Error("Cannot preserve old file");}if(rename(temp.c_str(),dst.c_str())){if(had)rename(old.c_str(),dst.c_str());throw Error("Cannot install file");}status="Downloaded: "+dst;};if(exists(dst))confirm("Replace local file? Original will be kept.",f);else f();}
-static void listRows(const std::vector<Entry>& es,int count,std::function<void(Entry)> fn,int y=0){int maxOff=std::max(0,(int)es.size()-count);offset=std::min(offset,maxOff);for(int i=0;i<count&&offset+i<(int)es.size();i++){auto e=es[offset+i];row(y+i,(e.dir?"[DIR]  ":"")+e.name,e.dir?"Open folder":"Select file",[e,fn](){fn(e);});}}
-static void build(){buttons.clear();title=page; if(page=="login"){
- title="Connect to cloud / Koofr or HTTPS WebDAV";row(0,"Server",cfg.url,[]{keyboard("HTTPS WebDAV server",cfg.url);});row(1,"Email / username",cfg.email.empty()?"Not set":cfg.email,[]{keyboard("Koofr email",cfg.email);});row(2,"App password",cfg.password.empty()?"Not set":"********",[]{keyboard("App password",cfg.password,true);});row(3,cfg.remember?"Remember password: ON":"Remember password: OFF","ON stores password on SD as readable text",[]{cfg.remember=!cfg.remember;});row(4,"Connect","Creates ForkCloud in the cloud",[]{connect();});row(5,"Exit","",[]{quit=true;});
- }else if(page=="home"){
- title="My catalogs";row(0,"[+] New catalog","Game save folder or regular files",[]{newName.clear();newGame=true;go("new");});int count=5;offset=std::min(offset,std::max(0,(int)cfg.cats.size()-count));for(int i=0;i<count&&i+offset<(int)cfg.cats.size();i++){auto c=cfg.cats[i+offset];row(i+1,(c.game?"[GAME]  ":"[DIR]  ")+c.name,c.game?"Game saves / 10 ZIP backups":"Regular files",[c](){openCat(c.name);});}add(52,580,570,48,"Refresh", "",[]{refreshHome();});add(658,580,570,48,"Settings", "",[]{go("login");});
- }else if(page=="new"){
- title="New catalog";row(0,"Name",newName.empty()?"Enter a name":newName,[]{keyboard("Catalog name",newName);});row(1,newGame?"Type: Game folder":"Type: Regular folder","Press A to change",[]{newGame=!newGame;});row(2,"Create","",[]{if(!safeName(newName)||newName.front()=='_')throw Error("Invalid catalog name");S p=join(REMOTE,newName);if(dav->present(p))throw Error("Catalog already exists");dav->mk(p);if(newGame){dav->mk(join(p,"_game"));dav->mk(join(p,"backups"));}cfg.cats.push_back({newName,newGame,""});save();go("home");status="Catalog created";});
- }else if(page=="game"){
- title="Game saves / "+catName;row(0,"[DIR] Local save folder",cat().path.empty()?"Select dedicated save folder":cat().path,[]{openBrowser("path");});add(52,235,570,175,"Upload saves","Current files stay uncompressed",[]{if(cat().path.empty())throw Error("Choose a save folder first");confirm("Upload? Close the game on both devices first.",[]{Sync(*dav,WORK).publish(remoteCat(),cat().path);status="Upload complete";});},blue,1);add(658,235,570,175,"Download saves","Keeps a local copy of previous files",[]{if(cat().path.empty())throw Error("Choose a save folder first");confirm("Replace local save folder? Close the game first.",[]{Sync(*dav,WORK).load(remoteCat(),cat().path);status="Download complete; previous local folder kept";});},green,2);add(52,430,1176,86,"Old saves","Up to 10 ZIP backups",[]{entries=Sync(*dav,WORK).history(remoteCat());go("history");});
- }else if(page=="history"){
- title="Old saves / "+catName+" / "+std::to_string(entries.size())+" of 10 / UTC";listRows(entries,6,[](Entry e){if(cat().path.empty())throw Error("Choose a save folder first");confirm("Restore "+e.name+"?",[e](){Sync(*dav,WORK).load(remoteCat(),cat().path,e.name);status="Backup restored; previous local folder kept";});});
- }else if(page=="files"){
- title="Files / "+catName+(cloudSub.empty()?"":" / "+cloudSub);row(0,"[DIR] Download destination",cat().path.empty()?"Choose a folder":cat().path,[]{openBrowser("path");});add(52,221,570,60,"Upload file","",[]{openBrowser("upload");});add(658,221,570,60,"[+] New subfolder","",[]{S n;if(keyboard("Folder name",n)){if(!safeName(n))throw Error("Invalid folder name");dav->mk(join(remoteFiles(),n));refreshFiles();}});listRows(entries,4,[](Entry e){if(e.dir){cloudSub=cloudSub.empty()?e.name:join(cloudSub,e.name);refreshFiles();}else dlFile(e.name);},2);
- }else if(page=="browser"){
- title="SD card / "+browser;row(0,browserMode=="path"?"Select this folder":"Choose a file below",browser,[]{if(browserMode=="path")chooseLocal(browser);});row(1,"[..] Parent folder","",[]{browser=parent(browser);entries=localList(browser);offset=0;});std::vector<Entry> es;for(auto&e:entries)if(e.dir||browserMode=="upload")es.push_back(e);listRows(es,4,[](Entry e){S p=join(browser,e.name);if(e.dir){browser=p;entries=localList(browser);offset=0;selected=0;}else chooseLocal(p);},2);
- }else if(page=="confirm"){
- title="Confirm operation";add(52,255,570,100,"Cancel","",[]{pending={};go(confirmReturn);});add(658,255,570,100,"Confirm","",[]{auto f=std::move(pending);go(confirmReturn);if(f)f();},blue);
- }}
-static void back(){status="";if(page=="confirm"){pending={};go(confirmReturn);}else if(page=="browser"){go(browserReturn);if(page=="files")refreshFiles();}else if(page=="history")go("game");else if(page=="files"&&!cloudSub.empty()){auto i=cloudSub.find_last_of('/');cloudSub=i==S::npos?"":cloudSub.substr(0,i);refreshFiles();}else if(page=="game"||page=="files"||page=="new")go("home");else if(page=="login"&&dav)go("home");else quit=true;}
-static void render(){build();drawFrame(title);if(page=="confirm")text(52,170,prompt,yellow,normal);if(buttons.empty())text(52,180,"No files or backups",muted);selected=std::clamp(selected,0,std::max(0,(int)buttons.size()-1));for(int i=0;i<(int)buttons.size();i++){auto& b=buttons[i];auto r=b.r;if(i==selected)rounded({r.x-3,r.y-3,r.w+6,r.h+6},accent);rounded(r,b.fill);int x=r.x+18,y=r.y+7;if(b.icon){cloudIcon(x,y+24,b.icon==1?accent:RGB{142,229,177},b.icon==1);x+=76;y+=38;}text(x,y,b.label,white,normal,r.w-(x-r.x)-16);if(!b.sub.empty())text(x,y+30,b.sub,muted,small,r.w-(x-r.x)-16);}text(52,640,status,status.rfind("Error:",0)==0?yellow:accent,small);rect({52,670,1176,1},panel);text(52,683,"A Select   B Back   D-pad Move   L/R Scroll   + Exit",muted,small);SDL_RenderPresent(ren);}
-static void run(const std::function<void()>& f){try{f();}catch(const std::exception& e){status=S("Error: ")+e.what();}dirty=true;}
-int main(int argc,char** argv){(void)argc;(void)argv;Result sock=socketInitializeDefault();Result pl=plInitialize(PlServiceType_User);if(R_FAILED(sock)||R_FAILED(pl)){consoleInit(nullptr);printf("Fork Cloud init failed: socket=%x font=%x\nPress + to exit\n",sock,pl);PadState p;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&p);while(appletMainLoop()){padUpdate(&p);if(padGetButtonsDown(&p)&HidNpadButton_Plus)break;consoleUpdate(nullptr);}consoleExit(nullptr);return 1;}curl_global_init(CURL_GLOBAL_DEFAULT);if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_EVENTS)||TTF_Init())return 2;win=SDL_CreateWindow("Fork Cloud",0,0,1280,720,SDL_WINDOW_SHOWN);if(!win)return 3;ren=SDL_CreateRenderer(win,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);if(!ren)ren=SDL_CreateRenderer(win,-1,SDL_RENDERER_SOFTWARE);if(!ren)return 4;SDL_RenderSetLogicalSize(ren,1280,720);PlFontData font{};if(R_FAILED(plGetSharedFontByType(&font,PlSharedFontType_Standard)))return 5;auto makeFont=[&](int size){return TTF_OpenFontRW(SDL_RWFromConstMem(font.address,(int)font.size),1,size);};small=makeFont(19);normal=makeFont(25);large=makeFont(38);if(!small||!normal||!large)return 6;
- progress=[](const S& s){drawStatus(s);};run([](){mkdirs(WORK);loadConfig();});PadState pad;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&pad);hidInitializeTouchScreen();bool touched=false;while(appletMainLoop()&&!quit){if(dirty){render();dirty=false;}SDL_Event event;while(SDL_PollEvent(&event))if(event.type==SDL_QUIT)quit=true;padUpdate(&pad);u64 k=padGetButtonsDown(&pad);if(k&HidNpadButton_Plus)break;if(k&HidNpadButton_B)run(back);else if(k&HidNpadButton_A){if(selected<(int)buttons.size()){auto f=buttons[selected].action;run(f);}}else if(k&(HidNpadButton_AnyUp|HidNpadButton_AnyLeft)){selected=std::max(0,selected-1);dirty=true;}else if(k&(HidNpadButton_AnyDown|HidNpadButton_AnyRight)){selected=std::min(std::max(0,(int)buttons.size()-1),selected+1);dirty=true;}else if(k&HidNpadButton_L){offset=std::max(0,offset-1);dirty=true;}else if(k&HidNpadButton_R){offset++;dirty=true;}HidTouchScreenState ts{};bool now=hidGetTouchScreenStates(&ts,1)>0&&ts.count>0;if(now&&!touched){SDL_Point p{(int)ts.touches[0].x,(int)ts.touches[0].y};for(int i=0;i<(int)buttons.size();i++)if(SDL_PointInRect(&p,&buttons[i].r)){selected=i;auto f=buttons[i].action;run(f);break;}}touched=now;svcSleepThread(16000000);}
- TTF_CloseFont(small);TTF_CloseFont(normal);TTF_CloseFont(large);TTF_Quit();SDL_DestroyRenderer(ren);SDL_DestroyWindow(win);SDL_Quit();dav.reset();curl_global_cleanup();plExit();socketExit();return 0;}
+#include "app.hpp"
+
+namespace app {
+bool keyboard(const S& title, S& val, Field field) {
+    SwkbdConfig k{};
+    if (R_FAILED(swkbdCreate(&k, 0)))
+        throw Error("Keyboard unavailable. Start hbmenu in title mode.");
+    if (field == Field::Password)
+        swkbdConfigMakePresetPassword(&k);
+    else
+        swkbdConfigMakePresetDefault(&k);
+    if (field == Field::Number)
+        swkbdConfigSetType(&k, SwkbdType_NumPad);
+    if (field == Field::Text)
+        swkbdConfigSetType(&k, SwkbdType_Normal);
+    swkbdConfigSetHeaderText(&k, title.c_str());
+    if (field != Field::Password)
+        swkbdConfigSetInitialText(&k, val.c_str());
+    swkbdConfigSetStringLenMax(&k, field == Field::Number ? 2 : field == Field::Password ? 250 : 500);
+    swkbdConfigSetReturnButtonFlag(&k, false);
+    char b[2048]{};
+    Result r = swkbdShow(&k, b, sizeof b);
+    swkbdClose(&k);
+    if (R_SUCCEEDED(r))
+        val = b;
+    volatile char* wipe = b;
+    for (size_t i = 0; i < sizeof b; i++)
+        wipe[i] = 0;
+    return R_SUCCEEDED(r);
+}
+} // namespace app
+
+int main(int, char**) {
+    Result sock = socketInitializeDefault(), pl = plInitialize(PlServiceType_User);
+    PadState pad;
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    padInitializeDefault(&pad);
+    if (R_FAILED(sock) || R_FAILED(pl)) {
+        consoleInit(nullptr);
+        printf("Fork Cloud init failed: socket=%x font=%x\nPress - to exit\n", sock, pl);
+        while (appletMainLoop()) {
+            padUpdate(&pad);
+            if (padGetButtonsDown(&pad) & (HidNpadButton_Minus | HidNpadButton_Plus))
+                break;
+            consoleUpdate(nullptr);
+        }
+        consoleExit(nullptr);
+        return 1;
+    }
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK || SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) ||
+        TTF_Init())
+        return 2;
+    auto win = SDL_CreateWindow("Fork Cloud", 0, 0, 1280, 720, SDL_WINDOW_SHOWN);
+    if (!win)
+        return 3;
+    auto ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!ren)
+        ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!ren)
+        return 4;
+    PlFontData font{};
+    if (R_FAILED(plGetSharedFontByType(&font, PlSharedFontType_Standard)))
+        return 5;
+    try {
+        ui::init(ren, font.address, int(font.size));
+    } catch (...) {
+        return 6;
+    }
+    hidInitializeTouchScreen();
+    {
+        app::App client;
+        client.start();
+        bool touched = false;
+        using app::Input;
+        while (appletMainLoop() && !client.quit) {
+            if (client.dirty)
+                client.render();
+            SDL_Event e;
+            while (SDL_PollEvent(&e))
+                if (e.type == SDL_QUIT)
+                    client.quit = true;
+            padUpdate(&pad);
+            u64 k = padGetButtonsDown(&pad);
+            HidTouchScreenState ts{};
+            bool now = hidGetTouchScreenStates(&ts, 1) > 0 && ts.count > 0;
+            if (k & (HidNpadButton_Minus | HidNpadButton_Plus))
+                break;
+            if (k & HidNpadButton_B)
+                client.input(Input::Back);
+            else if (k & HidNpadButton_A)
+                client.input(Input::Accept);
+            else if (k & HidNpadButton_X)
+                client.input(Input::Context);
+            else if (k & HidNpadButton_AnyUp)
+                client.input(Input::Up);
+            else if (k & HidNpadButton_AnyDown)
+                client.input(Input::Down);
+            else if (k & HidNpadButton_AnyLeft)
+                client.input(Input::Left);
+            else if (k & HidNpadButton_AnyRight)
+                client.input(Input::Right);
+            else if (k & HidNpadButton_L)
+                client.input(Input::Prev);
+            else if (k & HidNpadButton_R)
+                client.input(Input::Next);
+            else if (now && !touched)
+                client.touch(ts.touches[0].x, ts.touches[0].y);
+            touched = now;
+            svcSleepThread(16000000);
+        }
+    }
+    ui::finish();
+    TTF_Quit();
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    curl_global_cleanup();
+    plExit();
+    socketExit();
+    return 0;
+}
