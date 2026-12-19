@@ -40,7 +40,7 @@ int main(int, char**) {
     padInitializeDefault(&pad);
     if (R_FAILED(sock) || R_FAILED(pl)) {
         consoleInit(nullptr);
-        printf("Fork Cloud init failed: socket=%x font=%x\nPress - to exit\n", sock, pl);
+        printf("ChroNova init failed: socket=%x font=%x\nPress - to exit\n", sock, pl);
         while (appletMainLoop()) {
             padUpdate(&pad);
             if (padGetButtonsDown(&pad) & (HidNpadButton_Minus | HidNpadButton_Plus))
@@ -53,7 +53,7 @@ int main(int, char**) {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK || SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) ||
         TTF_Init())
         return 2;
-    auto win = SDL_CreateWindow("Fork Cloud", 0, 0, 1280, 720, SDL_WINDOW_SHOWN);
+    auto win = SDL_CreateWindow("ChroNova", 0, 0, 1280, 720, SDL_WINDOW_SHOWN);
     if (!win)
         return 3;
     auto ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);

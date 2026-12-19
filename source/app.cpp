@@ -584,8 +584,8 @@ void App::list(const std::vector<Entry>& items, int y, int count, std::function<
 void App::frame() {
     clear();
     icon(Cloud, 46, 19, 51, t.accent);
-    text(109, 44, "Fork Cloud", t.ink, Label);
-    text(126 + measure("Fork Cloud", Label), 46, "0.2.0", t.muted, Small);
+    text(109, 44, "ChroNova", t.ink, Label);
+    text(126 + measure("ChroNova", Label), 46, "0.3.0", t.muted, Small);
     S name = (signingIn ? draft.url : cfg.account.url) == Koofr ? "Koofr" : "WebDAV";
     S state = signingIn ? ru("Подключение", "Connecting")
               : dav     ? ru("Подключено", "Connected")
@@ -794,7 +794,7 @@ void App::context() {
         });
     if (p != Page::Home && p != Page::Login && dav)
         option(ru("Мои каталоги", "My catalogs"), Grid, [this] { go(Page::Home); });
-    option(ru("Закрыть Fork Cloud", "Exit Fork Cloud"), Exit, [this] { quit = true; });
+    option(ru("Закрыть ChroNova", "Exit ChroNova"), Exit, [this] { quit = true; });
 }
 void App::build() {
     switch (view.page) {
