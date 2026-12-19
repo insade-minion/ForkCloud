@@ -48,12 +48,12 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-keyout',str(t/'key.pem'),'-out',str(t/'cert.pem')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     srv=http.server.ThreadingHTTPServer(('127.0.0.1',0),Dav);srv.root=t/'remote';ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(t/'cert.pem',t/'key.pem');srv.socket=ctx.wrap_socket(srv.socket,server_side=True);threading.Thread(target=srv.serve_forever,daemon=True).start()
     flags=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','libcurl','libxml-2.0','minizip'],text=True))
-    subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Wpedantic',str(project/'source/core.cpp'),str(project/'tests/integration.cpp'),'-o',str(t/'test'),*flags],check=True)
+    subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Wpedantic',str(project/'source/core.cpp'),str(project/'source/integrity.cpp'),'-lcrypto',str(project/'tests/integration.cpp'),'-o',str(t/'test'),*flags],check=True)
     subprocess.run([str(t/'test'),str(t/'local'),f'https://localhost:{srv.server_port}/dav/',str(t/'cert.pem')],check=True)
     if os.getenv('FC_TEST_FONT'):
         sdl=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','sdl2'],text=True))
-        sources=[str(project/('source/'+s+'.cpp')) for s in ('app','core','ui','settings','vault')]
+        sources=[str(project/('source/'+s+'.cpp')) for s in ('app','core','images','integrity','ui','settings','vault')]
         subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Wpedantic','-DFC_TEST','-I'+str(project/'tests/mock'),
-            *sources,str(project/'tests/ui.cpp'),'-o',str(t/'ui'),*flags,*sdl,'-lSDL2_ttf','-lcrypto'],check=True)
+            *sources,str(project/'tests/ui.cpp'),'-o',str(t/'ui'),*flags,*sdl,'-lSDL2_ttf','-lcrypto','-l:libpng16.so.16','-l:libjpeg.so.62'],check=True)
         subprocess.run([str(t/'ui'),str(t/'prefs'),f'https://localhost:{srv.server_port}/dav/',str(t/'cert.pem'),os.environ['FC_TEST_FONT']],check=True)
     srv.shutdown()
