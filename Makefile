@@ -3,16 +3,16 @@ $(error DEVKITPRO is not set. Start the devkitPro MSYS2 terminal)
 endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libnx/switch_rules
-TARGET := ForkCloud
+TARGET := ChroNova
 BUILD := build
 SOURCES := source
-APP_TITLE := Fork Cloud
-APP_AUTHOR := Fork Cloud Project
-APP_VERSION := 0.2.0
+APP_TITLE := ChroNova
+APP_AUTHOR := ChroNova-NX
+APP_VERSION := 0.3.0
 ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 PKG := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
 # Use the portlibs' pkg-config data, not the host libraries.
-PACKAGES := sdl2 SDL2_ttf libcurl libxml-2.0 minizip
+PACKAGES := sdl2 SDL2_ttf libcurl libxml-2.0 minizip libpng libjpeg
 CFLAGS = -g -O2 -Wall -ffunction-sections -fdata-sections $(ARCH) -D__SWITCH__ $(INCLUDE) $(shell $(PKG) --cflags $(PACKAGES))
 CXXFLAGS = $(CFLAGS) -std=gnu++17 -fexceptions
 LDFLAGS = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

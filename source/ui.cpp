@@ -10,14 +10,19 @@ const Theme themes[] = {{0x10131b, 0x202530, 0x2a3140, 0x333b4c, 0xf2f6ff, 0xaab
                         {0x151323, 0x25223a, 0x322e4b, 0x403b5a, 0xf7f4ff, 0xc0b9da, 0xc1acff, 0x77e8dc,
                          0xffcb82, 0x3e325a, 0x1d4146, 0xffb3a5},
                         {0xf0f4fb, 0xffffff, 0xe7edf6, 0xcfd8e9, 0x172b46, 0x4f607b, 0x185ac1, 0x097051,
-                         0x956011, 0xdbeaff, 0xd4f3e7, 0xa7342b}};
+                         0x956011, 0xdbeaff, 0xd4f3e7, 0xa7342b},
+                        {0x000000, 0x151515, 0x242424, 0x333333, 0xffffff, 0xb7bdca, 0x88c5ff, 0x89e2b2,
+                         0xf5c57d, 0x132941, 0x103326, 0xff9989},
+                        {0x081d2b, 0x102f45, 0x1b4058, 0x2d5067, 0xf3fbff, 0xabc6db, 0x65cefa, 0x7eedc4,
+                         0xffcb82, 0x1d4867, 0x13433c, 0xffad98}};
 Theme t = themes[0];
-static SDL_Renderer* renderer;
+SDL_Renderer* renderer;
 static TTF_Font* fonts[4];
 static std::map<std::tuple<Icon, int, Color>, SDL_Texture*> textures;
 
 void init(SDL_Renderer* r, const void* bytes, int size) {
     renderer = r;
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     SDL_RenderSetLogicalSize(r, 1280, 720);
     int pts[] = {18, 22, 25, 36};
     for (int i = 0; i < 4; i++) {
@@ -29,6 +34,7 @@ void init(SDL_Renderer* r, const void* bytes, int size) {
     }
 }
 void finish() {
+    clearImages();
     for (auto& it : textures)
         SDL_DestroyTexture(it.second);
     textures.clear();
@@ -46,10 +52,10 @@ void clear() {
 void present() {
     SDL_RenderPresent(renderer);
 }
-void box(SDL_Rect r, Color c, int radius) {
+void box(SDL_Rect r, Color c, int radius, int alpha) {
     if (r.w <= 0 || r.h <= 0)
         return;
-    color(c);
+    SDL_SetRenderDrawColor(renderer, c >> 16, c >> 8, c, alpha);
     int a = std::min({radius, r.h / 2, r.w / 2});
     SDL_Rect mid{r.x, r.y + a, r.w, r.h - 2 * a};
     if (mid.h > 0)
@@ -135,6 +141,47 @@ struct Glyph {
     }
     void draw(Icon kind) {
         switch (kind) {
+        case Pencil:
+            path({7, 40, 10, 29, 33, 6, 42, 15, 19, 38, 7, 40});
+            stroke(27, 12, 36, 21);
+            break;
+        case Trash:
+            path({10, 12, 13, 41, 35, 41, 38, 12});
+            stroke(6, 12, 42, 12);
+            path({17, 11, 17, 6, 31, 6, 31, 11});
+            stroke(20, 19, 20, 34);
+            stroke(28, 19, 28, 34);
+            break;
+        case Nova:
+            ring(12, 28, 8.5, 3.8, 90, 272);
+            ring(25, 21, 13, 3.8, 188, 299);
+            ring(35, 27.5, 9, 3.8, -53, 90);
+            stroke(12, 36.5, 35, 36.5, 3.8);
+            for (int y = -7; y <= 7; y++) {
+                float half = 6 * std::pow(1 - std::abs(y) / 7.f, 2.f);
+                stroke(36 - half, 15 + y, 36 + half, 15 + y, 1.4);
+            }
+            break;
+        case Drive:
+            path({17, 7, 31, 7, 44, 31, 37, 42, 10, 42, 4, 31, 17, 7}, 4);
+            path({10, 42, 31, 7, 17, 7, 31, 31, 44, 31, 4, 31}, 3);
+            break;
+        case Mega:
+            ring(24, 24, 20);
+            path({14, 31, 14, 17, 24, 26, 34, 17, 34, 31}, 4);
+            break;
+        case Dropbox:
+            for (int x : {14, 34})
+                for (int y : {11, 25})
+                    for (int i = -6; i <= 6; ++i)
+                        stroke(x - (6 - std::abs(i)) * 1.4f, y + i, x + (6 - std::abs(i)) * 1.4f, y + i, 2);
+            path({16, 36, 24, 41, 32, 36}, 5);
+            break;
+        case KoofrIcon:
+            ring(24, 24, 20);
+            path({17, 12, 17, 35}, 4);
+            path({32, 14, 18, 24, 32, 34}, 4);
+            break;
         case Cloud:
         case Upload:
         case Download:

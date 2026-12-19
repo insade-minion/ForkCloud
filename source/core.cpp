@@ -17,6 +17,7 @@
 #include <cstdlib>
 namespace fc {
 std::function<void(int64_t, int64_t)> transfer;
+std::function<bool()> cancelRequested;
 std::function<void(const S&)> progress = [](const S&) {};
 S join(const S& a, const S& b) {
     return a.empty() ? b : a.back() == '/' ? a + b : a + "/" + b;
@@ -116,7 +117,7 @@ void validateGamePath(const S& p) {
         if (c >= 'A' && c <= 'Z')
             c += 32;
     for (S bad : {"sdmc:/nintendo", "sdmc:/atmosphere", "sdmc:/bootloader", "sdmc:/emuMMC",
-                  "sdmc:/switch/forkcloud", "sdmc:/switch"}) {
+                  "sdmc:/switch/chronova", "sdmc:/switch/forkcloud", "sdmc:/switch"}) {
         for (char& c : bad)
             if (c >= 'A' && c <= 'Z')
                 c += 32;
@@ -215,6 +216,7 @@ void unzipFolder(const S& in, const S& dst) {
                 if (exists(p))
                     throw Error("Duplicate ZIP entry");
                 mkdirs(p.substr(0, p.find_last_of('/')));
+                requireSpace(dst, i.uncompressed_size);
                 if (unzOpenCurrentFile(z) != UNZ_OK)
                     throw Error("Cannot open ZIP entry");
                 FILE* f = fopen(p.c_str(), "wb");
@@ -267,7 +269,9 @@ static size_t fileRead(char* p, size_t a, size_t b, void* v) {
     size_t n = fread(p, 1, a * b, f);
     return ferror(f) ? CURL_READFUNC_ABORT : n;
 }
-static int tick(void*, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+static int tick(void* cancellable, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    if (cancellable && cancelRequested && cancelRequested())
+        return 1;
     if (transfer && (un || dn)) {
         try {
             transfer(un ? un : dn, un ? ut : dt);
@@ -304,7 +308,8 @@ S Dav::url(const S& path) const {
     }
     return out;
 }
-long Dav::request(const S& method, const S& path, S* response, const S& file, const S& dest, bool allow404) {
+long Dav::request(const S& method, const S& path, S* response, const S& file, const S& dest, bool allow404,
+                  int64_t resume, const S& etag) {
     progress(method + " " + path);
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> c(curl_easy_init(), curl_easy_cleanup);
     if (!c)
@@ -331,6 +336,8 @@ long Dav::request(const S& method, const S& path, S* response, const S& file, co
     curl_easy_setopt(h, CURLOPT_WRITEDATA, response ? response : &body);
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, tick);
+    if (method == "GET" || method == "PUT")
+        curl_easy_setopt(h, CURLOPT_XFERINFODATA, h);
     curl_slist* raw = nullptr;
     auto header = [&](const S& s) {
         auto p = curl_slist_append(raw, s.c_str());
@@ -342,14 +349,23 @@ long Dav::request(const S& method, const S& path, S* response, const S& file, co
         raw = p;
     };
     const char* xml = "<?xml version=\"1.0\"?><d:propfind "
-                      "xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>";
+                      "xmlns:d=\"DAV:\"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/"
+                      "><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>";
     if (method == "PROPFIND") {
         header(response ? "Depth: 1" : "Depth: 0");
         header("Content-Type: application/xml");
         curl_easy_setopt(h, CURLOPT_POSTFIELDS, xml);
         curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)strlen(xml));
     }
-    if (method == "MOVE") {
+    if (method == "GET" && !etag.empty()) {
+        if (etag.size() > 512 || etag.front() != '"' || etag.back() != '"' ||
+            etag.find_first_of("\r\n") != S::npos)
+            throw Error("Invalid ETag");
+        header("If-Match: " + etag);
+        if (resume)
+            curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume);
+    }
+    if (method == "MOVE" || method == "COPY") {
         header("Destination: " + url(dest));
         header("Overwrite: F");
     }
@@ -370,7 +386,7 @@ long Dav::request(const S& method, const S& path, S* response, const S& file, co
         curl_easy_setopt(h, CURLOPT_INFILESIZE_LARGE, (curl_off_t)st.st_size);
     }
     if (method == "GET") {
-        f.reset(fopen(file.c_str(), "wb"));
+        f.reset(fopen(file.c_str(), resume ? "ab" : "wb"));
         if (!f)
             throw Error("Cannot write " + file);
         curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, fileWrite);
@@ -385,11 +401,15 @@ long Dav::request(const S& method, const S& path, S* response, const S& file, co
         io = fclose(ptr) == 0;
     } // A multi-status MOVE/DELETE can hide a partial failure. Never treat it as committed.
     bool success = method == "PROPFIND" ? status == 207
-                   : method == "GET"    ? status == 200
+                   : method == "GET"    ? status == (resume ? 206 : 200)
                                         : status == 200 || status == 201 || status == 204;
     if (rc != CURLE_OK || !io || (!success && !(allow404 && status == 404))) {
-        if (method == "GET")
+        if (method == "GET" &&
+            (etag.empty() || !io || !success ||
+             (rc != CURLE_PARTIAL_FILE && rc != CURLE_OPERATION_TIMEDOUT && rc != CURLE_RECV_ERROR)))
             std::remove(file.c_str());
+        if (rc == CURLE_ABORTED_BY_CALLBACK)
+            throw Error("Transfer cancelled");
         throw Error(rc != CURLE_OK ? S("Network: ") + (err[0] ? err : curl_easy_strerror(rc))
                     : !io          ? "SD write error"
                                    : "HTTP " + std::to_string(status) + " " + method);
@@ -452,6 +472,23 @@ std::vector<Entry> Dav::list(const S& path) {
             continue;
         S h = decode(pathOnly(content(child(x, "href"))));
         if (h == parent) {
+            if (path == "ForkCloud") {
+                used = available = -1;
+                for (auto p = x->children; p; p = p->next)
+                    if (tag(p, "propstat") && content(child(p, "status")).find(" 200 ") != S::npos) {
+                        auto quota = [&](const char* name, int64_t& dst) {
+                            S v = content(child(child(p, "prop"), name));
+                            if (!v.empty() && v.find_first_not_of("0123456789") == S::npos) {
+                                errno = 0;
+                                auto value = std::strtoll(v.c_str(), nullptr, 10);
+                                if (!errno)
+                                    dst = value;
+                            }
+                        };
+                        quota("quota-used-bytes", used);
+                        quota("quota-available-bytes", available);
+                    }
+            }
             self = true;
             continue;
         }
@@ -462,9 +499,14 @@ std::vector<Entry> Dav::list(const S& path) {
         if (!safeName(n))
             throw Error("Unsupported remote name: " + n);
         int64_t size = -1;
+        S etag;
         bool found = false, dir = false;
         for (auto p = x->children; p; p = p->next)
             if (tag(p, "propstat") && content(child(p, "status")).find(" 200 ") != S::npos) {
+                S id = content(child(child(p, "prop"), "getetag"));
+                if (id.size() >= 2 && id.size() <= 512 && id.front() == '"' && id.back() == '"' &&
+                    id.find_first_of("\r\n") == S::npos)
+                    etag = id;
                 auto rt = child(child(p, "prop"), "resourcetype");
                 S value = content(child(child(p, "prop"), "getcontentlength"));
                 if (!value.empty() && value.find_first_not_of("0123456789") == S::npos) {
@@ -482,7 +524,7 @@ std::vector<Entry> Dav::list(const S& path) {
             throw Error("Missing WebDAV properties");
         if (std::any_of(out.begin(), out.end(), [&](auto& e) { return e.name == n; }))
             throw Error("Duplicate WebDAV name");
-        out.push_back({n, dir, size});
+        out.push_back({n, dir, size, etag});
     }
     if (!self)
         throw Error("WebDAV response missing folder");
@@ -497,11 +539,38 @@ void Dav::mk(const S& p) {
     if (!present(p))
         request("MKCOL", p);
 }
+void Dav::createDirectory(const S& p) {
+    request("MKCOL", p);
+}
 void Dav::del(const S& p) {
     request("DELETE", p, nullptr, {}, {}, true);
 }
 void Dav::move(const S& p, const S& dst) {
     request("MOVE", p, nullptr, {}, dst);
+}
+void Dav::copy(const S& p, const S& dst) {
+    request("COPY", p, nullptr, {}, dst);
+}
+void Dav::getFile(const S& p, const S& path, const Entry& entry) {
+    // Resume only an interrupted GET with a strong ETag and a known length.
+    bool retry = !entry.etag.empty() && entry.size > 0;
+    for (int attempt = 0;; ++attempt) {
+        struct stat st{};
+        auto offset = attempt && stat(path.c_str(), &st) == 0 ? st.st_size : 0;
+        if (offset >= entry.size)
+            offset = 0;
+        try {
+            request("GET", p, nullptr, path, {}, false, offset, retry ? entry.etag : S{});
+            if (entry.size >= 0 && (stat(path.c_str(), &st) || st.st_size != entry.size))
+                throw Error("Download size mismatch");
+            return;
+        } catch (const Error& ex) {
+            if (!attempt && retry && S(ex.what()).rfind("Network:", 0) == 0 && exists(path))
+                continue;
+            std::remove(path.c_str());
+            throw;
+        }
+    }
 }
 void Dav::put(const S& p, const S& f) {
     request("PUT", p, nullptr, f);
@@ -518,21 +587,34 @@ void Dav::downloadTree(const S& p, const S& local) {
         if (e.dir)
             downloadTree(r, l);
         else {
-            get(r, l);
+            requireSpace(local, e.size);
+            getFile(r, l, e);
             struct stat st{};
             if (e.size >= 0 && (stat(l.c_str(), &st) || st.st_size != e.size))
                 throw Error("Download size mismatch: " + e.name);
         }
     }
 }
-void Dav::uploadTree(const S& p, const S& local) {
+void Dav::uploadTree(const S& p, const S& local, const S& prior, const S& old) {
     mk(p);
     for (auto& e : localList(local)) {
         auto r = join(p, e.name), l = join(local, e.name);
+        S was = old.empty() ? S{} : join(old, e.name), from = prior.empty() ? S{} : join(prior, e.name);
         if (e.dir)
-            uploadTree(r, l);
-        else
+            uploadTree(r, l, from, was);
+        else {
+            if (!was.empty() && exists(was) && !isDir(was) && fileHash(was) == fileHash(l)) {
+                try {
+                    copy(from, r);
+                    continue;
+                } catch (const Error& ex) {
+                    S why = ex.what();
+                    if (why.rfind("HTTP 405", 0) && why.rfind("HTTP 501", 0))
+                        throw;
+                }
+            }
             put(r, l);
+        }
     }
 }
 static bool archiveName(const S& n) {
@@ -569,36 +651,12 @@ void Sync::recover(const S& cat) {
             throw Error("Cloud has current + _previous. Inspect both in Koofr before deleting _previous.");
     }
 }
-static bool equalFiles(const S& a, const S& b) {
-    std::unique_ptr<FILE, int (*)(FILE*)> left(fopen(a.c_str(), "rb"), fclose);
-    std::unique_ptr<FILE, int (*)(FILE*)> right(fopen(b.c_str(), "rb"), fclose);
-    if (!left || !right)
-        throw Error("Cannot compare save files");
-    std::vector<char> x(32768), y(x.size());
-    for (;;) {
-        auto n = fread(x.data(), 1, x.size(), left.get());
-        auto m = fread(y.data(), 1, y.size(), right.get());
-        if (ferror(left.get()) || ferror(right.get()))
-            throw Error("SD read failed");
-        if (n != m || memcmp(x.data(), y.data(), n))
-            return false;
-        if (!n)
-            return true;
-    }
-}
-static bool equalTrees(const S& a, const S& b) {
-    const auto left = localList(a), right = localList(b);
-    if (left.size() != right.size())
-        return false;
-    for (size_t i = 0; i < left.size(); ++i) {
-        const auto& e = left[i];
-        if (e.name != right[i].name || e.dir != right[i].dir)
-            return false;
-        S x = join(a, e.name), y = join(b, e.name);
-        if (e.dir ? !equalTrees(x, y) : e.size != right[i].size || !equalFiles(x, y))
-            return false;
-    }
-    return true;
+void Sync::check(const S& local, const S& cloud) {
+    if (!approvedLocal.empty()) {
+        if (local != approvedLocal || cloud != approvedCloud)
+            throw Error("Saves changed again. Try again.");
+    } else if (!baseline.empty() && local != cloud && local != baseline && cloud != baseline)
+        throw Conflict(local, cloud);
 }
 static bool containsFile(const S& path) {
     for (const auto& e : localList(path))
@@ -621,20 +679,32 @@ bool Sync::publish(const S& cat, const S& path) {
         tmp = join(work, "job_" + uniqueId());
     } while (exists(tmp));
     mkdirs(tmp);
+    S next, part;
+    bool ownsStage = false;
     try {
         const S old = join(tmp, "old"), zip = join(tmp, "backup.zip");
-        if (had) {
+        result = treeHash(path);
+        if (had)
             d.downloadTree(cur, old);
-            if (equalTrees(old, path)) {
+        S previous = treeHash(old);
+        check(result, previous);
+        if (had) {
+            if (previous == result) {
                 removeTree(tmp);
                 return false; // No replacement, duplicate ZIP, or history pruning.
             }
         }
-        S next;
         do {
             next = join(cat, "_incoming_" + uniqueId());
         } while (d.present(next));
-        d.uploadTree(next, path);
+        d.createDirectory(next);
+        ownsStage = true;
+        d.uploadTree(next, path, smart && had ? cur : S{}, smart && had ? old : S{});
+        const S verified = join(tmp, "verified");
+        d.downloadTree(next, verified);
+        if (treeHash(verified) != result || treeHash(path) != result)
+            throw Error("SHA-256 mismatch before publish");
+        removeTree(verified);
         if (had) {
             if (containsFile(old)) {
                 zipFolder(old, zip);
@@ -642,12 +712,27 @@ bool Sync::publish(const S& cat, const S& path) {
                 do {
                     backup = join(join(cat, "backups"), "Save_" + uniqueId() + ".zip");
                 } while (d.present(backup) || d.present(backup + ".part"));
-                d.put(backup + ".part", zip);
-                d.move(backup + ".part", backup);
+                part = backup + ".part";
+                d.put(part, zip);
+                S checkZip = join(tmp, "verify.zip");
+                d.get(backup + ".part", checkZip);
+                if (fileHash(zip) != fileHash(checkZip))
+                    throw Error("Backup SHA-256 mismatch");
+                // Promote the archive only after the conflict recheck below.
+            }
+            // Catch edits made by a second device while preparing the replacement.
+            d.downloadTree(cur, verified);
+            if (treeHash(verified) != previous)
+                throw Error("Cloud changed during upload");
+            if (!part.empty()) {
+                d.move(part, part.substr(0, part.size() - 5));
+                part.clear();
             }
             d.move(cur, prev);
         }
         try {
+            // A lost response from MOVE is ambiguous. Never clean up an uncertain commit.
+            ownsStage = false;
             d.move(next, cur);
         } catch (...) {
             if (had) {
@@ -665,6 +750,18 @@ bool Sync::publish(const S& cat, const S& path) {
         removeTree(tmp);
         return true;
     } catch (...) {
+        if (ownsStage) {
+            try {
+                d.del(next);
+            } catch (...) {
+            }
+        }
+        if (!part.empty()) {
+            try {
+                d.del(part);
+            } catch (...) {
+            }
+        }
         try {
             removeTree(tmp);
         } catch (...) {
@@ -690,6 +787,7 @@ void Sync::replaceLocal(const S& stage, const S& path) {
 void Sync::load(const S& cat, const S& path, const S& archive) {
     validateGamePath(path);
     recover(cat);
+    S initial = treeHash(path);
     S stage = path + ".forkcloud_incoming_" + uniqueId();
     while (exists(stage))
         stage = path + ".forkcloud_incoming_" + uniqueId();
@@ -707,7 +805,15 @@ void Sync::load(const S& cat, const S& path, const S& archive) {
         }
         if (!containsFile(stage))
             throw Error("Cloud save is empty");
-        replaceLocal(stage, path);
+        result = treeHash(stage);
+        if (treeHash(path) != initial)
+            throw Error("Local saves changed. Close the game.");
+        if (archive.empty())
+            check(initial, result);
+        if (initial == result)
+            removeTree(stage);
+        else
+            replaceLocal(stage, path);
         std::remove(zip.c_str());
     } catch (...) {
         std::remove(zip.c_str());

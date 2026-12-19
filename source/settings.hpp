@@ -14,6 +14,10 @@ struct Config {
     int theme = 0, limit = DefaultLimit;
     bool grid = true, russian = true;
     std::vector<Catalog> cats;
+    S wallpaper;
+    int shade = 40, opacity = 90, sort = 0;
+    bool animate = true, smart = true, log = true, vibrate = false;
+    std::vector<S> events;
 };
 
 // Only the protected token goes to disk. Login drafts never enter the saved config.

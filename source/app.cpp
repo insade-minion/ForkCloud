@@ -83,6 +83,10 @@ void App::run(Action f) {
             msg = ru("В локальной папке нет файлов", "Local folder has no files");
         else if (msg == "Cloud save is empty")
             msg = ru("В облаке нет файлов сохранения", "Cloud save has no files");
+        else if (msg == "Transfer cancelled")
+            msg = ru("Передача отменена", "Transfer cancelled");
+        else if (msg == "Not enough free space on SD")
+            msg = ru("Недостаточно места на SD", "Not enough free space on SD");
         else if (msg == "Protected folder")
             msg = ru("Это защищённая папка", "Protected folder");
         else if (msg == "Invalid catalog name")
@@ -105,7 +109,13 @@ void App::change(const std::function<void(Config&)>& edit) {
 void App::start() {
     run([this] {
         mkdirs(work);
-        auto state = readSettings(file, cfg);
+        S source = file;
+        if (root == "sdmc:/switch/ChroNova" && !exists(file) && !exists(file + ".old")) {
+            S legacy = "sdmc:/switch/ForkCloud/settings.txt";
+            if (exists(legacy) || exists(legacy + ".old"))
+                source = legacy;
+        }
+        auto state = readSettings(source, cfg);
         t = themes[cfg.theme];
         draft = cfg.account;
         if (state == ReadResult::Locked) {
@@ -152,8 +162,10 @@ void App::connectAccount() {
         auto client = std::make_unique<Dav>(draft.url, draft.email, draft.password, ca);
         client->mk(remote);
         Config next = cfg;
-        if (!draft.sameIdentity(cfg.account))
+        if (!draft.sameIdentity(cfg.account)) {
             next.cats.clear();
+            next.events.clear();
+        }
         next.account = draft;
         refresh(next, *client);
         // Keep the previous session intact on a network or credential failure.
@@ -170,6 +182,10 @@ void App::connectAccount() {
         }
         cfg = std::move(next);
         dav = std::move(client);
+        clipboard.clear();
+        marks.clear();
+        filePositions.clear();
+        sdPositions.clear();
         draft = {};
         go(Page::Home, cfg.cats.empty() ? 0 : 2);
     } catch (...) {
@@ -189,7 +205,7 @@ void App::forget() {
     local.clear();
     archives.clear();
     go(Page::Login, 2);
-    message(ru("Пароль удалён с карты SD", "Saved password removed"));
+    message(ru("Пароль удалён из ChroNova", "ChroNova password removed"));
 }
 void App::refresh(Config& target, Dav& client) {
     auto list = client.list(remote);
@@ -201,6 +217,16 @@ void App::refresh(Config& target, Dav& client) {
                                    [&](const auto& c) { return c.name == e.name && c.game == game; });
             refreshed.push_back(it == target.cats.end() ? Catalog{e.name, game, ""} : *it);
         }
+    // Keep the user's order, append newly discovered catalogs.
+    std::map<S, size_t> rank;
+    for (size_t i = 0; i < target.cats.size(); ++i)
+        rank[target.cats[i].name] = i;
+    auto order = [&](const Catalog& c) {
+        auto it = rank.find(c.name);
+        return it == rank.end() ? rank.size() : it->second;
+    };
+    std::stable_sort(refreshed.begin(), refreshed.end(),
+                     [&](const auto& a, const auto& b) { return order(a) < order(b); });
     target.cats = std::move(refreshed);
 }
 Catalog& App::cat() {
@@ -215,16 +241,14 @@ void App::createCatalog() {
     S p = join(remote, newName);
     if (dav->present(p))
         throw Error("Catalog already exists");
-    dav->mk(p);
+    dav->createDirectory(p);
     if (newGame) {
         dav->mk(join(p, "_game"));
         dav->mk(join(p, "backups"));
     }
     cfg.cats.push_back({newName, newGame, ""});
-    go(Page::Home, 2);
-    int batch = cfg.grid ? 6 : 5;
-    view.offset = ((int(cfg.cats.size()) - 1) / batch) * batch;
-    view.selected += (int(cfg.cats.size()) - 1) % batch;
+    cfg.cats.back().profiles = newGame && newProfiles;
+    focusHome(int(cfg.cats.size()) - 1);
     save();
     message(ru("Каталог создан", "Catalog created"));
 }
@@ -232,6 +256,8 @@ void App::openCat(const S& name) {
     parentView = view;
     catName = name;
     cloudSub.clear();
+    filePositions.clear();
+    marks.clear();
     if (cat().game)
         go(Page::Game);
     else
@@ -239,23 +265,55 @@ void App::openCat(const S& name) {
 }
 void App::refreshFiles(S sub) {
     auto result = dav->list(sub.empty() ? remoteCat() : join(remoteCat(), sub));
+    if (view.page == Page::Files)
+        filePositions[cloudSub] = view;
+    if (sub != cloudSub)
+        marks.clear();
     cloudSub = std::move(sub);
     cloud = std::move(result);
-    go(Page::Files);
+    sortFiles();
+    auto found = filePositions.find(cloudSub);
+    if (found != filePositions.end())
+        view = found->second;
+    else
+        go(Page::Files, cloud.empty() ? 0 : 3);
 }
 void App::navigateSD(const S& path) {
     auto result = localList(path);
     if (pickingPath)
         result.erase(std::remove_if(result.begin(), result.end(), [](auto& e) { return !e.dir; }),
                      result.end());
+    if (imageMode)
+        result.erase(std::remove_if(result.begin(), result.end(),
+                                    [](auto& e) {
+                                        if (e.dir)
+                                            return false;
+                                        auto dot = e.name.rfind('.');
+                                        if (dot == S::npos)
+                                            return true;
+                                        auto ext = e.name.substr(dot + 1);
+                                        for (char& c : ext)
+                                            if (c >= 'A' && c <= 'Z')
+                                                c += 32;
+                                        return ext != "jpg" && ext != "jpeg" && ext != "png";
+                                    }),
+                     result.end());
+    if (view.page == Page::Browser)
+        sdPositions[browser] = view;
     browser = path;
     local = std::move(result);
-    go(Page::Browser);
+    auto found = sdPositions.find(path);
+    if (found != sdPositions.end())
+        view = found->second;
+    else
+        go(Page::Browser, pickingPath || local.empty() ? 0 : 1);
 }
 void App::openBrowser(bool path) {
     beforeBrowser = view;
     pickingPath = path;
-    navigateSD(isDir(cat().path) ? cat().path : "sdmc:/");
+    imageMode = 0;
+    sdPositions.clear();
+    navigateSD(isDir(cat().localPath()) ? cat().localPath() : "sdmc:/");
 }
 void App::confirm(S question, S info, Action f, S more) {
     prompt = std::move(question);
@@ -266,15 +324,30 @@ void App::confirm(S question, S info, Action f, S more) {
     go(Page::Confirm);
 }
 void App::chooseLocal(S p) {
+    if (imageMode) {
+        clearImages();
+        if (!picture(p, imageMode == 1 ? SDL_Rect{0, 0, 1280, 720} : SDL_Rect{0, 0, 208, 110}))
+            throw Error(
+                ru("Выбери PNG или JPEG до 12 Мп и 16 МиБ", "Select PNG or JPEG up to 12 MP and 16 MiB"));
+        if (imageMode == 1)
+            change([&](Config& c) { c.wallpaper = p; });
+        else
+            editCat([&](Catalog& c) { c.cover = p; });
+        imageMode = 0;
+        view = beforeBrowser;
+        return;
+    }
     if (pickingPath) {
         if (cat().game)
             validateGamePath(p);
         change([&](Config& next) {
             for (auto& c : next.cats)
                 if (c.name == catName) {
-                    if (c.path != p)
-                        c.lastSync.clear();
-                    c.path = p;
+                    if (c.localPath() != p) {
+                        c.last().clear();
+                        c.baseline().clear();
+                    }
+                    c.localPath() = p;
                 }
         });
         view = beforeBrowser;
@@ -282,8 +355,7 @@ void App::chooseLocal(S p) {
         return;
     }
     const S n = p.substr(p.find_last_of('/') + 1), dest = join(remoteFiles(), n);
-    if (cloudSub.empty() && n == "_game")
-        throw Error("Reserved name: _game");
+    regularTarget(n);
     for (auto& e : cloud)
         if (e.name == n && e.dir)
             throw Error(ru("В облаке есть папка с этим именем", "A cloud folder has this name"));
@@ -292,7 +364,23 @@ void App::chooseLocal(S p) {
         S temp = dest + ".fc_incoming_" + uniqueId();
         while (dav->present(temp))
             temp = dest + ".fc_incoming_" + uniqueId();
-        dav->put(temp, p);
+        try {
+            dav->put(temp, p);
+            auto entries = dav->list(remoteFiles());
+            auto staged = std::find_if(entries.begin(), entries.end(), [&](const Entry& e) {
+                return join(remoteFiles(), e.name) == temp && !e.dir;
+            });
+            struct stat st{};
+            if (staged == entries.end() || stat(p.c_str(), &st) ||
+                (staged->size >= 0 && staged->size != st.st_size))
+                throw Error("Upload size mismatch");
+        } catch (...) {
+            try {
+                dav->del(temp);
+            } catch (...) {
+            }
+            throw;
+        }
         S old = dest + ".fc_previous_" + uniqueId();
         bool had = dav->present(dest);
         if (had) {
@@ -335,7 +423,8 @@ void App::downloadFile(Entry e) {
         S temp = dst + ".fc_part_" + uniqueId();
         while (exists(temp))
             temp = dst + ".fc_part_" + uniqueId();
-        dav->get(src, temp);
+        requireSpace(cat().path, e.size);
+        dav->getFile(src, temp, e);
         struct stat st{};
         if (e.size >= 0 && (stat(temp.c_str(), &st) || st.st_size != e.size)) {
             std::remove(temp.c_str());
@@ -367,45 +456,86 @@ void App::downloadFile(Entry e) {
         receive();
 }
 void App::openHistory() {
-    archives = Sync(*dav, work, cfg.limit).history(remoteCat());
-    go(Page::History);
+    archives = Sync(*dav, work, keep()).history(profileRoot());
+    if (view.page != Page::History) {
+        beforeHistory = view;
+        go(Page::History);
+    }
 }
 void App::syncGame(bool upload, S archive) {
-    if (cat().path.empty())
+    if (cat().localPath().empty())
         throw Error(ru("Сначала выбери папку сохранений", "Choose a save folder first"));
     S question = upload            ? ru("Обновить файлы в облаке?", "Update cloud files?")
-                 : archive.empty() ? ru("Заменить папку сохранений на SD?", "Replace save folder on SD?")
+                 : archive.empty() ? ru("Заменить сохранения на SD?", "Replace saves on SD?")
                                    : ru("Восстановить архив на SD?", "Restore this backup on SD?");
-    S desc = upload ? ru("Закрой игру на обоих устройствах. Лимит архивов на игру — ",
-                         "Close the game on both devices. Backup limit per game: ") +
-                          std::to_string(cfg.limit)
+    S desc = upload ? ru("Закрой игру на обоих устройствах. Лимит ZIP · ",
+                         "Close the game on both devices. ZIP limit · ") +
+                          std::to_string(keep())
                     : ru("Закрой игру. Прежняя папка останется рядом на SD.",
                          "Close the game. Your old folder will be kept on SD.");
     confirm(
-        question, (archive.empty() ? catName : archive) + "   ·   " + cat().path,
-        [this, upload, archive] {
-            Sync sync(*dav, work, cfg.limit);
-            if (upload) {
-                bool changed = sync.publish(remoteCat(), cat().path);
-                message(changed ? ru("Сохранения выгружены", "Saves uploaded")
-                                : ru("Изменений нет. Архив не создан.", "No changes. No backup created."));
-            } else {
-                sync.load(remoteCat(), cat().path, archive);
-                go(Page::Game);
-                message(archive.empty() ? ru("Сохранения скачаны", "Saves downloaded")
-                                        : ru("Архив восстановлен на SD", "Backup restored on SD"));
-            }
-            cat().lastSync = stamp();
-            save();
-        },
-        desc);
+        question,
+        (archive.empty() ? catName : archive) + (cat().active.empty() ? "" : " / " + cat().active) +
+            "   ·   " + cat().localPath(),
+        [this, upload, archive] { performSync(upload, archive); }, desc);
 }
-
+void App::performSync(bool upload, S archive, S localHash, S remoteHash) {
+    Sync sync(*dav, work, keep());
+    sync.smart = cfg.smart;
+    sync.baseline = cat().baseline();
+    sync.approvedLocal = localHash;
+    sync.approvedCloud = remoteHash;
+    bool changed = true;
+    try {
+        if (upload)
+            changed = sync.publish(profileRoot(), cat().localPath());
+        else
+            sync.load(profileRoot(), cat().localPath(), archive);
+    } catch (const Conflict& c) {
+        picker(ru("Обе версии изменились", "Both versions changed"),
+               {ru("Отмена", "Cancel"), ru("Оставить с SD · заменить облако", "Keep SD · replace cloud"),
+                ru("Оставить из облака · заменить SD", "Keep cloud · replace SD")},
+               0, [this, l = c.local, r = c.cloud](int i) {
+                   if (!i)
+                       return;
+                   confirm(
+                       ru("Подтвердить замену?", "Confirm replacement?"),
+                       i == 1 ? "SD → " + catName : catName + " → SD",
+                       [this, i, l, r] { performSync(i == 1, "", l, r); }, cat().localPath());
+               });
+        return;
+    }
+    if (!archive.empty())
+        view = beforeHistory;
+    cat().last() = stamp();
+    if (archive.empty())
+        cat().baseline() = sync.result;
+    S label = !changed          ? ru("Изменений нет", "No changes")
+              : upload          ? ru("Выгружено", "Uploaded")
+              : archive.empty() ? ru("Скачано", "Downloaded")
+                                : ru("Архив восстановлен", "Backup restored");
+    logEvent(label + " · " + catName + (cat().active.empty() ? "" : " / " + cat().active));
+    save();
+    message(label);
+}
+void App::logEvent(const S& value) {
+    if (!cfg.log)
+        return;
+    cfg.events.insert(cfg.events.begin(), dateTime(stamp()) + "   " + value);
+    if (cfg.events.size() > 50)
+        cfg.events.resize(50);
+}
 void App::back() {
     switch (view.page) {
     case Page::Confirm:
         pending = {};
         view = beforeConfirm;
+        break;
+    case Page::Choice:
+        view = beforeChoice;
+        break;
+    case Page::Events:
+        view = beforeEvents;
         break;
     case Page::Menu:
         view = beforeMenu;
@@ -417,7 +547,7 @@ void App::back() {
             view = beforeBrowser;
         break;
     case Page::History:
-        go(Page::Game, 3);
+        view = beforeHistory;
         break;
     case Page::Files:
         if (!cloudSub.empty()) {
@@ -437,16 +567,20 @@ void App::back() {
             quit = true;
         break;
     case Page::Limit:
-        go(Page::Settings, 3);
+        view = beforeLimit;
         break;
     case Page::Settings:
-        go(Page::Home, 1);
+        view = beforeSettings;
         break;
     case Page::New:
-        go(Page::Home);
+        view = beforeNew;
         break;
     case Page::Home:
-        go(Page::Home);
+        if (view.selected >= 2)
+            view.selected = 1;
+        else if (!cfg.cats.empty())
+            view.selected = 2;
+        reordering = false;
         break;
     }
 }
@@ -455,23 +589,73 @@ void App::menu() {
         back();
         return;
     }
-    if (view.page == Page::Confirm)
+    if (view.page == Page::Confirm || view.page == Page::Choice || view.page == Page::Events)
         return;
+    menuItem = view.selected >= first && capacity ? view.offset + view.selected - first : -1;
+    if (view.page == Page::Home && menuItem >= 0 && menuItem < int(cfg.cats.size()))
+        catName = cfg.cats[menuItem].name;
     beforeMenu = view;
+    menuStart = SDL_GetTicks();
     go(Page::Menu);
 }
-void App::scroll(int by) {
+void App::focusHome(int index) {
+    int cols = cfg.grid ? 5 : 1, count = cfg.grid ? 10 : 5;
+    go(Page::Home);
+    if (cfg.cats.empty())
+        return;
+    index = std::clamp(index, 0, int(cfg.cats.size()) - 1);
+    view.offset = std::max(0, (index / cols + 1) * cols - count);
+    view.selected = 2 + index - view.offset;
+}
+void App::shift(int rows) {
+    slide = 0;
     if (capacity <= 0 || total <= capacity)
         return;
-    int start = std::clamp(view.offset + by * capacity, 0, ((total - 1) / capacity) * capacity);
-    if (start != view.offset) {
-        view.offset = start;
-        view.selected = first;
+    int last = std::max(0, ((total + columns - 1) / columns) * columns - capacity);
+    int target = std::clamp(view.offset + rows * columns, 0, last);
+    if (view.offset == target)
+        return;
+    if (cfg.animate && std::abs(rows) == 1) {
+        slide = rows;
+        scrollStart = SDL_GetTicks();
+        scrollPage = view.page;
+        departing.clear();
+        int index = rows > 0 ? first : first + capacity - columns;
+        for (int i = index; i < std::min(index + columns, int(buttons.size())); i++)
+            departing.push_back(buttons[i]);
+    }
+    view.offset = target;
+    view.selected = std::clamp(view.selected, first, first + std::min(capacity, total - target) - 1);
+}
+void App::scroll(int by) {
+    shift(by * capacity / columns);
+}
+void App::swipe(int rows) {
+    if (!reordering) {
+        shift(rows);
+        dirty = true;
     }
 }
 void App::move(int dx, int dy) {
     if (buttons.empty())
         return;
+    if (reordering && view.page == Page::Home) {
+        reorder(dx + dy * columns);
+        return;
+    }
+    if (view.page == Page::Settings) {
+        if (view.selected < 5) {
+            if (dx > 0 && buttons.size() > 5)
+                view.selected = 5;
+            if (dy) {
+                tab = view.selected = std::clamp(view.selected + dy, 0, 4);
+            }
+        } else if (dx < 0)
+            view.selected = tab;
+        else if (dy)
+            view.selected = std::clamp(view.selected + dy, 5, int(buttons.size()) - 1);
+        return;
+    }
     if (view.page == Page::Limit && dx && view.selected < 3) {
         proposed = std::clamp(proposed + dx, 1, MaxLimit);
         view.selected = 1;
@@ -493,14 +677,14 @@ void App::move(int dx, int dy) {
     if (capacity && view.selected >= first && dy) {
         if (dy > 0 && best < 0 && view.offset + capacity < total) {
             int col = (view.selected - first) % columns;
-            scroll(1);
-            view.selected += std::min(col, total - view.offset - 1);
+            shift(1);
+            view.selected = first + std::min(capacity - columns + col, total - view.offset - 1);
             return;
         }
         if (dy < 0 && best < first && view.offset > 0) {
             int col = (view.selected - first) % columns;
-            scroll(-1);
-            view.selected = first + capacity - columns + col;
+            shift(-1);
+            view.selected = first + col;
             return;
         }
     }
@@ -510,6 +694,19 @@ void App::move(int dx, int dy) {
 void App::input(Input k) {
     if (k == Input::Exit) {
         quit = true;
+        return;
+    }
+    if (reordering) {
+        if (k == Input::Accept || k == Input::Back || k == Input::Context) {
+            reordering = false;
+            dirty = true;
+            return;
+        }
+        if (k == Input::Next || k == Input::Prev)
+            return;
+    }
+    if (k == Input::Mark) {
+        run([this] { mark(); });
         return;
     }
     if (k == Input::Accept) {
@@ -524,10 +721,15 @@ void App::input(Input k) {
     else if (k == Input::Prev || k == Input::Next)
         scroll(k == Input::Prev ? -1 : 1);
     else
-        move((k == Input::Right) - (k == Input::Left), (k == Input::Down) - (k == Input::Up));
+        run([this, k] {
+            move((k == Input::Right) - (k == Input::Left), (k == Input::Down) - (k == Input::Up));
+        });
     dirty = true;
 }
-void App::touch(int x, int y) {
+void App::touch(int x, int y, bool hold) {
+    if ((view.page == Page::Menu && cfg.animate && SDL_GetTicks() - menuStart < 155) ||
+        (slide && scrollPage == view.page && SDL_GetTicks() - scrollStart < 100))
+        return;
     SDL_Point p{x, y};
     for (auto& hit : targets)
         if (SDL_PointInRect(&p, &hit.first)) {
@@ -537,8 +739,17 @@ void App::touch(int x, int y) {
         }
     for (int i = 0; i < int(buttons.size()); ++i)
         if (SDL_PointInRect(&p, &buttons[i].r)) {
+            if (reordering && i >= first) {
+                run([this, i] {
+                    reorder(i - view.selected);
+                    reordering = false;
+                });
+                return;
+            }
             view.selected = i;
-            input(Input::Accept);
+            input(hold && i >= first && (view.page == Page::Home || view.page == Page::Files)
+                      ? Input::Context
+                      : Input::Accept);
             return;
         }
 }
@@ -555,7 +766,8 @@ void App::paginate(int size, int count, int cols) {
     capacity = count;
     columns = cols;
     first = int(buttons.size());
-    view.offset = std::clamp(view.offset, 0, std::max(0, (size - 1) / count * count));
+    int last = std::max(0, (size + cols - 1) / cols * cols - count);
+    view.offset = std::clamp(view.offset / cols * cols, 0, last);
 }
 void App::list(const std::vector<Entry>& items, int y, int count, std::function<void(Entry)> fn, S empty) {
     paginate(int(items.size()), count);
@@ -573,27 +785,43 @@ void App::list(const std::vector<Entry>& items, int y, int count, std::function<
                                             : ru("Выгрузить", "Upload");
         if (!e.dir && e.size >= 0)
             hint = bytes(e.size) + "    ·    " + hint;
+        if (imageMode && view.page == Page::Browser && !e.dir)
+            hint = ru("Выбрать", "Choose");
+        bool marked = view.page == Page::Files && marks.count(e.name);
         row(
             y + j * 82, name, hist ? e.name + "    ·    " + hint : hint,
-            e.dir  ? Folder
-            : hist ? History
-                   : fileIcon(e.name),
-            [fn, e] { fn(e); }, e.dir ? t.gold : t.accent);
+            marked  ? Check
+            : e.dir ? Folder
+            : hist  ? History
+                    : fileIcon(e.name),
+            [fn, e] { fn(e); },
+            marked  ? t.mint
+            : e.dir ? t.gold
+                    : t.accent);
     }
 }
 void App::frame() {
     clear();
-    icon(Cloud, 46, 19, 51, t.accent);
-    text(109, 44, "Fork Cloud", t.ink, Label);
-    text(126 + measure("Fork Cloud", Label), 46, "0.2.0", t.muted, Small);
+    if (picture(cfg.wallpaper, {0, 0, 1280, 720})) {
+        box({0, 0, 1280, 720}, t.bg, 0, 255 * cfg.shade / 100);
+        box({0, 0, 1280, 88}, t.bg, 0, 195);
+        box({0, 596, 1280, 124}, t.bg, 0, 180);
+    }
+    icon(Nova, 45, 16, 57, cfg.theme == 2 ? t.accent : 0x26ddff);
+    text(109, 44, "ChroNova", t.ink, Label);
+
     S name = (signingIn ? draft.url : cfg.account.url) == Koofr ? "Koofr" : "WebDAV";
     S state = signingIn ? ru("Подключение", "Connecting")
               : dav     ? ru("Подключено", "Connected")
                         : ru("Нет подключения", "Disconnected");
     S line = name + "   ·   " + state;
+    if (dav && dav->available >= 0)
+        line = ru("Свободно ", "Free ") + bytes(dav->available) + "    ·    " + line;
+    if (dav && dav->used >= 0)
+        line = ru("Занято ", "Used ") + bytes(dav->used) + "    ·    " + line;
     int w = measure(line, Small);
     box({1200 - w, 40, 10, 10}, dav && !signingIn ? t.mint : t.gold, 5);
-    text(1230, 45, line, t.muted, Small, 560, 2);
+    text(1230, 45, line, t.muted, Small, 898, 2);
     box({48, 87, 1184, 1}, t.line);
 }
 void App::busy() {
@@ -613,7 +841,10 @@ void App::busy() {
     int pct = length > 0 ? std::min(100, int(100.0 * done / length)) : 0;
     if (length > 0)
         box({235, 390, 810 * pct / 100, 10}, c, 5);
-    text(235, 439, ru("Не вынимай карту SD", "Keep the SD card inserted"), t.muted, Small, 415);
+    text(235, 439,
+         up || down ? ru("B   Отменить передачу", "B   Cancel transfer")
+                    : ru("Не вынимай карту SD", "Keep the SD card inserted"),
+         t.muted, Small, 415);
     if (done)
         text(1045, 439,
              bytes(done) + (length > 0 ? " / " + bytes(length) + "   " + std::to_string(pct) + "%" : ""), c,
@@ -625,13 +856,15 @@ void App::home() {
     add(
         {730, 108, 264, 56}, ru("Новый каталог", "New catalog"), "", NewFolder,
         [this] {
+            beforeNew = view;
+            newProfiles = false;
             newName.clear();
             newGame = true;
             go(Page::New);
         },
-        t.upload, t.accent);
-    add({1010, 108, 222, 56}, ru("Настройки", "Settings"), "", Gear, [this] { go(Page::Settings); });
-    paginate(int(cfg.cats.size()), cfg.grid ? 6 : 5, cfg.grid ? 2 : 1);
+        t.panel, t.gold);
+    add({1010, 108, 222, 56}, ru("Настройки", "Settings"), "", Gear, [this] { showSettings(); });
+    paginate(int(cfg.cats.size()), cfg.grid ? 10 : 5, cfg.grid ? 5 : 1);
     if (cfg.cats.empty()) {
         icon(NewFolder, 593, 271, 94, t.gold);
         text(640, 404, ru("Создай первый каталог", "Create your first catalog"), t.ink, Label, 1050, 1);
@@ -641,30 +874,29 @@ void App::home() {
              t.muted, Body, 1100, 1);
     }
     for (int i = 0; i < capacity && view.offset + i < total; i++) {
-        auto c = cfg.cats[view.offset + i];
-        SDL_Rect r = cfg.grid ? SDL_Rect{48 + (i % 2) * 601, 190 + i / 2 * 136, 583, 118}
+        auto& c = cfg.cats[view.offset + i];
+        SDL_Rect r = cfg.grid ? SDL_Rect{48 + i % 5 * 240, 186 + i / 5 * 204, 224, 188}
                               : SDL_Rect{48, 185 + i * 82, 1184, 72};
-        S type = c.game ? ru("Сохранения", "Game saves") : ru("Файлы", "Files");
-        S hint = c.path.empty() ? ru("Указать папку на SD", "Choose an SD folder") : c.path;
+        S meta = c.game ? (c.last().empty() ? ru("Нет синхронизаций", "Not synced")
+                                            : dateTime(c.last()).substr(0, 16))
+                        : (c.path.empty() ? ru("Файлы", "Files") : c.path);
         add(
-            r, c.name, type + "   ·   " + hint, c.game ? Game : Folder, [this, c] { openCat(c.name); }, 0,
+            r, c.name, meta, c.game ? Game : Folder, [this, name = c.name] { openCat(name); }, 0,
             c.game ? t.accent : t.gold, true);
+        buttons.back().tile = cfg.grid;
+        buttons.back().cover = c.cover;
     }
 }
 void App::login() {
     text(48, 136, ru("Вход в облако", "Cloud account"), t.ink, Heading);
     text(1232, 136, ru("Используй пароль приложения", "Use an app password"), t.muted, Body, 565, 2);
-    row(185, ru("Сервер", "Server"), draft.url, Earth, [this] {
-        S url = draft.url;
-        if (keyboard(ru("Сервер HTTPS WebDAV", "HTTPS WebDAV server"), url) && url != draft.url) {
-            draft.url = url;
-            draft.password.clear();
-        }
-    });
+    row(185, draft.url == Koofr ? "Koofr" : "WebDAV", draft.url, Earth, [this] { servicePicker(); });
+    serviceButton(draft.url == Koofr ? 0 : 1);
+    buttons.back().dropdown = true;
     row(267, ru("Электронная почта", "Email / username"),
         draft.email.empty() ? ru("Ввести адрес", "Enter email") : draft.email, Person, [this] {
             S email = draft.email;
-            if (keyboard(ru("Почта Koofr", "Koofr email"), email) && email != draft.email) {
+            if (keyboard(ru("Почта или логин", "Email or username"), email) && email != draft.email) {
                 draft.email = email;
                 draft.password.clear();
                 view.selected = 2;
@@ -688,61 +920,56 @@ void App::login() {
             : ru("Выкл. · Пароль только на этот сеанс", "Off · Password for this session only"),
         draft.remember ? Check : Key,
         [this] {
-            bool enable = !draft.remember;
-            // A switch for the active account takes effect immediately, even when offline.
-            if (draft.sameIdentity(cfg.account) && draft.complete() &&
-                draft.password == cfg.account.password) {
-                change([enable](Config& c) { c.account.remember = enable; });
-                message(enable ? ru("Автовход включён", "Auto sign-in enabled")
-                               : ru("Пароль удалён с SD. Сеанс остаётся открытым.",
-                                    "Password removed from SD for future launches."));
-            }
-            draft.remember = enable;
+            picker(ru("Автовход", "Auto sign-in"),
+                   {ru("Выкл. · только на этот сеанс", "Off · this session only"),
+                    ru("Вкл. · на этой консоли", "On · this console")},
+                   draft.remember, [this](int enabled) {
+                       bool enable = enabled;
+                       // A switch for the active account takes effect immediately, even when offline.
+                       if (draft.sameIdentity(cfg.account) && draft.complete() &&
+                           draft.password == cfg.account.password) {
+                           change([enable](Config& c) { c.account.remember = enable; });
+                           message(enable ? ru("Автовход включён", "Auto sign-in enabled")
+                                          : ru("Автовход ChroNova отключён. Сеанс остаётся открытым.",
+                                               "Password removed from SD for future launches."));
+                       }
+                       draft.remember = enable;
+                   });
         },
         draft.remember ? t.mint : t.muted);
+    buttons.back().dropdown = true;
     add(
         {48, 520, 894, 68},
         draft.complete() ? ru("Подключиться", "Connect") : ru("Войти в облако", "Sign in"), "", Cloud,
         [this] { connectAccount(); }, t.upload, t.accent);
     add({960, 520, 272, 68}, cfg.russian ? "English" : "Русский", "", Earth, [this] {
-        if (dav)
-            change([](Config& c) { c.russian = !c.russian; });
-        else
-            cfg.russian = !cfg.russian;
-    });
-}
-void App::settings() {
-    text(48, 136, ru("Настройки", "Settings"), t.ink, Heading);
-    const S names[] = {ru("Ночь", "Night"), ru("Сумерки", "Dusk"), ru("День", "Day")};
-    row(
-        185, ru("Цветовая тема", "Colour theme"), names[cfg.theme], Sun,
-        [this] { change([](Config& c) { c.theme = (c.theme + 1) % 3; }); }, t.gold);
-    row(267, ru("Вид каталогов", "Catalog layout"), cfg.grid ? ru("Плитки", "Tiles") : ru("Список", "List"),
-        cfg.grid ? Grid : List, [this] { change([](Config& c) { c.grid = !c.grid; }); });
-    row(349, ru("Язык", "Language"), cfg.russian ? "Русский" : "English", Earth,
-        [this] { change([](Config& c) { c.russian = !c.russian; }); });
-    row(431, ru("Архивы сохранений", "Save history"),
-        ru("На каждую игру · ", "Per game · ") + std::to_string(cfg.limit), History, [this] {
-            proposed = cfg.limit;
-            go(Page::Limit, 1);
+        picker(ru("Язык", "Language"), {"English", "Русский"}, cfg.russian, [this](int i) {
+            if (dav)
+                change([=](Config& c) { c.russian = i; });
+            else
+                cfg.russian = i;
         });
-    row(
-        513, ru("Облачный аккаунт", "Cloud account"),
-        cfg.account.email + (cfg.account.remember
-                                 ? ru("   ·   Автовход включён", "   ·   Auto sign-in on")
-                                 : ru("   ·   Автовход выключен", "   ·   Auto sign-in off")),
-        Person, [this] { showLogin(); }, t.mint);
+    });
+    buttons.back().arrow = buttons.back().dropdown = true;
 }
 void App::game() {
     text(48, 136, catName, t.ink, Heading, 710);
     text(1230, 136,
-         cat().lastSync.empty() ? ru("Синхронизаций пока нет", "Not synced yet")
-                                : ru("Синхронизация · ", "Last sync · ") + dateTime(cat().lastSync),
+         cat().last().empty() ? ru("Синхронизаций пока нет", "Not synced yet")
+                              : ru("Синхронизация · ", "Last sync · ") + dateTime(cat().last()),
          t.muted, Small, 470, 2);
     row(
         185, ru("Папка сохранений на SD", "Local save folder"),
-        cat().path.empty() ? ru("Выбрать папку", "Select folder") : cat().path, Folder,
+        cat().localPath().empty() ? ru("Выбрать папку", "Select folder") : cat().localPath(), Folder,
         [this] { openBrowser(true); }, t.gold);
+    if (cat().profiles) {
+        buttons.back().r.w = 740;
+        add(
+            {804, 185, 428, 72}, ru("Профиль", "Profile"),
+            cat().active.empty() ? ru("Основной", "Default") : cat().active, Person, [this] { profiles(); },
+            0, t.accent, true);
+        buttons.back().dropdown = true;
+    }
     add(
         {48, 276, 583, 188}, ru("Выгрузить", "Upload saves"), ru("С карты SD в облако", "SD card to cloud"),
         Upload, [this] { syncGame(true); }, t.upload, t.accent);
@@ -752,52 +979,113 @@ void App::game() {
         t.mint);
     add(
         {48, 483, 1184, 94}, ru("Старые сохранения", "Old saves"),
-        ru("Восстановить из ZIP   ·   Лимит ", "Restore from ZIP   ·   Limit ") + std::to_string(cfg.limit),
+        ru("Восстановить из ZIP   ·   Лимит ", "Restore from ZIP   ·   Limit ") + std::to_string(keep()),
         History, [this] { openHistory(); }, 0, t.accent, true);
 }
 void App::context() {
-    text(48, 136, ru("Действия", "Actions"), t.ink, Heading);
-    int y = 185;
-    auto option = [&](S name, Icon g, Action f) {
-        row(y, name, "", g, [this, f] {
-            view = beforeMenu;
-            f();
-        });
-        y += 82;
-    };
     Page p = beforeMenu.page;
-    if (p == Page::Home || p == Page::Files || p == Page::History) {
+    bool folder = p == Page::Game || (p == Page::Home && menuItem >= 0 && menuItem < int(cfg.cats.size()));
+    int x = 784;
+    Uint32 elapsed = SDL_GetTicks() - menuStart;
+    if (cfg.animate && elapsed < 155) {
+        float left = 1 - elapsed / 155.f;
+        x += int(left * left * 496);
+        dirty = true;
+    }
+    box({0, 88, 1280, 552}, 0, 0, 70);
+    box({x, 88, 496, 552}, t.panel, 0, 238);
+    text(x + 28, 125, folder ? catName : ru("Действия", "Actions"), t.ink, Label, 440);
+    std::vector<Button> all;
+    auto option = [&](S label, Icon g, Action f) {
+        add(
+            {x + 24, 0, 424, 45}, label, "", g,
+            [this, f] {
+                view = beforeMenu;
+                f();
+            },
+            t.well,
+            (g == Close || g == Trash) ? t.alert
+            : g == Folder              ? t.gold
+                                       : t.accent,
+            true);
+        all.push_back(std::move(buttons.back()));
+        buttons.pop_back();
+    };
+    if (folder)
+        folderActions(option);
+    if (p == Page::Files)
+        fileActions(option);
+    if (p == Page::Home || p == Page::Files || p == Page::History)
         option(ru("Обновить", "Refresh"), Reload, [this, p] {
             if (p == Page::Home)
-                change([this](Config& copy) { refresh(copy, *dav); });
+                change([this](Config& next) { refresh(next, *dav); });
             else if (p == Page::History)
                 openHistory();
             else
                 refreshFiles(cloudSub);
             message(ru("Список обновлён", "Refreshed"));
         });
-    }
+    if (p == Page::Settings)
+        option(ru("Проверить обновления", "Check for updates"), Reload, [this] { checkRelease(); });
     if (p == Page::Browser)
-        option(ru("Закрыть проводник", "Close SD browser"), Close, [this] { view = beforeBrowser; });
-    if (p == Page::Game || p == Page::Files)
-        option(ru("Сменить папку на SD", "Change SD folder"), Folder, [this] { openBrowser(true); });
+        option(ru("Закрыть проводник", "Close browser"), Close, [this] { view = beforeBrowser; });
+    if (p == Page::Files)
+        option(ru("Папка на SD", "SD folder"), Folder, [this] { openBrowser(true); });
     if (p == Page::Game)
         option(ru("Старые сохранения", "Old saves"), History, [this] { openHistory(); });
-    if (dav && p != Page::Settings && p != Page::Login)
-        option(ru("Настройки", "Settings"), Gear, [this] { go(Page::Settings); });
     if ((p == Page::Settings || p == Page::Login) && (dav || cfg.account.remember) &&
         !cfg.account.email.empty())
-        option(ru("Забыть пароль и выйти из аккаунта", "Forget password and sign out"), Key, [this] {
+        option(ru("Забыть пароль и выйти", "Forget password and sign out"), Key, [this] {
             confirm(ru("Удалить сохранённый пароль?", "Remove saved password?"),
-                    ru("Каталоги, пути и файлы сохранятся.", "Catalogs, paths and files will stay."),
+                    ru("Каталоги, пути и файлы сохранятся.", "Folders and paths will stay."),
                     [this] { forget(); });
         });
+    if (!folder && dav && p != Page::Settings && p != Page::Login)
+        option(ru("Настройки", "Settings"), Gear, [this] { showSettings(); });
     if (p != Page::Home && p != Page::Login && dav)
-        option(ru("Мои каталоги", "My catalogs"), Grid, [this] { go(Page::Home); });
-    option(ru("Закрыть Fork Cloud", "Exit Fork Cloud"), Exit, [this] { quit = true; });
+        option(ru("Мои каталоги", "My folders"), Grid, [this] { go(Page::Home); });
+    if (!folder)
+        option(ru("Закрыть ChroNova", "Exit ChroNova"), Exit, [this] { quit = true; });
+    paginate(int(all.size()), 9);
+    for (int j = 0; j < capacity && view.offset + j < total; j++) {
+        auto item = all[view.offset + j];
+        item.r.y = 157 + 52 * j;
+        buttons.push_back(std::move(item));
+    }
+    targets.push_back({{0, 88, x, 552}, [this] { input(Input::Back); }});
 }
 void App::build() {
     switch (view.page) {
+    case Page::Choice: {
+        box({0, 88, 1280, 552}, 0, 0, 110);
+        box({225, 98, 830, 527}, t.panel, 22);
+        text(255, 137, choiceTitle, t.ink, Label, 775);
+        paginate(int(choices.size()), 6);
+        for (int j = 0; j < capacity && view.offset + j < total; j++) {
+            int i = view.offset + j;
+            add(
+                {253, 178 + j * 72, 774, 60}, choices[i], "", None,
+                [this, i] {
+                    auto callback = choose;
+                    view = beforeChoice;
+                    callback(i);
+                },
+                t.well, t.ink, true);
+            if (services)
+                serviceButton(i);
+        }
+        break;
+    }
+    case Page::Events:
+        text(48, 136, ru("История синхронизаций", "Sync history"), t.ink, Heading);
+        paginate(int(cfg.events.size()), 5);
+        if (!total)
+            text(640, 342, ru("Здесь появятся завершённые операции", "Completed operations will appear here"),
+                 t.muted, Body, 1100, 1);
+        for (int j = 0; j < capacity && view.offset + j < total; j++)
+            row(185 + j * 82, cfg.events[view.offset + j], "", Clock,
+                [this, j] { message(cfg.events[view.offset + j]); });
+        break;
     case Page::Login:
         login();
         break;
@@ -829,7 +1117,22 @@ void App::build() {
         add(
             {48, 481, 1184, 94}, ru("Создать", "Create"),
             newGame ? ru("Игровая папка", "Game folder") : ru("Обычная папка", "Regular folder"), Check,
-            [this] { createCatalog(); }, t.download, t.mint);
+            [this] {
+                if (!newGame) {
+                    createCatalog();
+                    return;
+                }
+                if (!safeName(newName) || newName.front() == '_')
+                    throw Error("Invalid catalog name");
+                picker(ru("Использовать несколько профилей?", "Use multiple profiles?"),
+                       {ru("Нет · один профиль", "No · one profile"),
+                        ru("Да · можно изменить в свойствах", "Yes · change later in properties")},
+                       0, [this](int i) {
+                           newProfiles = i;
+                           createCatalog();
+                       });
+            },
+            t.download, t.mint);
         break;
     case Page::Files:
         text(48, 136, catName + (cloudSub.empty() ? "" : "  /  " + cloudSub), t.ink, Heading, 1184);
@@ -847,10 +1150,11 @@ void App::build() {
                 if (keyboard(ru("Название папки", "Folder name"), n)) {
                     if (!safeName(n) || (cloudSub.empty() && n == "_game"))
                         throw Error(ru("Недопустимое имя", "Invalid folder name"));
+                    regularTarget(n);
                     S p = join(remoteFiles(), n);
                     if (dav->present(p))
                         throw Error(ru("Имя уже занято", "Name already in use"));
-                    dav->mk(p);
+                    dav->createDirectory(p);
                     refreshFiles(cloudSub);
                 }
             },
@@ -890,7 +1194,7 @@ void App::build() {
         text(48, 136, ru("Старые сохранения", "Old saves"), t.ink, Heading, 735);
         text(1230, 136,
              ru("Архивов · ", "Backups · ") + std::to_string(archives.size()) +
-                 ru("    Лимит · ", "    Limit · ") + std::to_string(cfg.limit),
+                 ru("    Лимит · ", "    Limit · ") + std::to_string(keep()),
              t.muted, Body, 440, 2);
         list(
             archives, 185, 5, [this](Entry e) { syncGame(false, e.name); },
@@ -899,7 +1203,8 @@ void App::build() {
     case Page::Limit:
         text(48, 136, ru("Архивы сохранений", "Save history"), t.ink, Heading);
         box({48, 185, 1184, 290}, t.panel, 21);
-        text(640, 231, ru("Количество ZIP на каждую игру", "ZIP backups per game"), t.ink, Label, 1100, 1);
+        text(640, 231, perGame ? catName : ru("Количество ZIP на каждую игру", "ZIP backups per game"), t.ink,
+             Label, 1100, 1);
         add({337, 270, 120, 92}, "", "", Minus, [this] { proposed = std::max(1, proposed - 1); }, t.well);
         add(
             {478, 270, 324, 92}, std::to_string(proposed), "", None,
@@ -928,15 +1233,19 @@ void App::build() {
             {48, 501, 1184, 80}, ru("Применить", "Apply"), "", Check,
             [this] {
                 auto apply = [this] {
-                    change([this](Config& c) { c.limit = proposed; });
-                    go(Page::Settings, 3);
+                    if (perGame)
+                        editCat([this](Catalog& c) { c.limit = proposed; });
+                    else
+                        change([this](Config& c) { c.limit = proposed; });
+                    view = beforeLimit;
                     message(ru("Лимит сохранён", "Limit saved"));
                 };
-                if (proposed < cfg.limit)
+                int old = perGame ? keep() : cfg.limit;
+                if (proposed < old)
                     confirm(ru("Уменьшить лимит архивов?", "Lower the backup limit?"),
-                            ru("Было ", "Current limit: ") + std::to_string(cfg.limit) +
+                            ru("Было ", "Current limit: ") + std::to_string(old) +
                                 ru("   ·   Станет ", "   ·   New limit: ") + std::to_string(proposed) +
-                                ru(" на каждую игру", " per game"),
+                                ru(" на профиль", " per profile"),
                             apply,
                             ru("После выгрузки изменений самые старые ZIP сверх лимита будут удалены.",
                                "After changed saves upload successfully, the oldest ZIPs above the limit "
@@ -973,13 +1282,38 @@ void App::drawButton(const Button& b, bool focused) {
         box({r.x - 4, r.y - 4, r.w + 8, r.h + 8}, t.accent, 20);
         box({r.x - 1, r.y - 1, r.w + 2, r.h + 2}, t.bg, 17);
     }
-    box(r, b.fill, 16);
+    box(r, b.fill, std::min(16, r.h / 3), focused ? 255 : cfg.opacity * 255 / 100);
+    if (b.tile) {
+        SDL_Rect thumb{r.x + 8, r.y + 8, 208, 110};
+        if (!picture(b.cover, thumb)) {
+            box(thumb, b.glyph == Game ? t.upload : t.well, 12);
+            icon(b.glyph, r.x + 82, r.y + 33, 60, b.tint);
+        }
+        text(r.x + 13, r.y + 139, b.label, t.ink, Body, 198);
+        text(r.x + 13, r.y + 166, b.sub, t.muted, Small, 198);
+        return;
+    }
+    if (!b.badge.empty()) {
+        icon(b.glyph, x, mid - 17, 34, b.tint);
+        int width = measure(b.badge, Small) + 26;
+        int left = r.x + r.w - width - (b.dropdown ? 58 : 20);
+        box({left, mid - 17, width, 34}, b.badgeColor, 10);
+        box({left + 1, mid - 16, width - 2, 32}, b.fill, 9);
+        text(left + width / 2, mid, b.badge, b.badgeColor, Small, width, 1);
+        text(x + 50, mid, b.label, t.ink, Body, left - x - 64);
+        text(x + 205, mid, b.sub, t.muted, Small, left - x - 225);
+        if (b.dropdown)
+            icon(Down, r.x + r.w - 42, mid - 12, 24, t.muted);
+        return;
+    }
     bool tall = r.h >= 110;
     if (b.sub.empty() && !b.arrow) {
         int w = measure(b.label, Body) + (b.glyph == None ? 0 : b.label.empty() ? 36 : 45);
         x = std::max(r.x + 15, r.x + (r.w - w) / 2);
     }
-    if (b.glyph != None) {
+    if (!b.cover.empty() && picture(b.cover, {x, mid - 24, 78, 48}))
+        x += 94;
+    else if (b.glyph != None) {
         int d = tall ? (r.h > 150 ? 70 : 45) : 34;
         if (tall && b.arrow) {
             box({x, mid - 35, 70, 70}, b.glyph == Game ? t.upload : t.well, 20);
@@ -994,7 +1328,7 @@ void App::drawButton(const Button& b, bool focused) {
     }
     int w = r.x + r.w - x - (b.arrow ? 58 : 19);
     if (b.arrow)
-        icon(Next, r.x + r.w - 42, mid - 12, 24, t.muted);
+        icon(b.dropdown ? Down : Next, r.x + r.w - 42, mid - 12, 24, t.muted);
     bool stacked = !b.sub.empty() && (tall || !b.arrow || r.h > 80);
     if (stacked) {
         text(x, mid - (tall ? 17 : 15), b.label, tall && !b.arrow ? b.tint : t.ink, Label, w);
@@ -1003,6 +1337,8 @@ void App::drawButton(const Button& b, bool focused) {
         int titleW = std::min(measure(b.label, Body), w * 55 / 100);
         text(x, mid, b.label, t.ink, Body, titleW);
         text(x + w, mid, b.sub, t.muted, Small, w - titleW - 20, 2);
+    } else if (b.glyph == None && b.arrow) {
+        text(x, mid, b.label, t.ink, Body, w);
     } else if (b.glyph == None) {
         text(r.x + r.w / 2, mid, b.label, t.ink, Heading, r.w - 30, 1);
     } else
@@ -1029,67 +1365,119 @@ void App::footer() {
         action = ru("Изменить", "Change");
     if (p == Page::Home && view.selected >= 2)
         action = ru("Открыть", "Open");
+    if (reordering)
+        action = ru("Готово", "Done");
     if (p == Page::Limit && view.selected == 1)
         action = ru("Ввести", "Enter");
     if (p == Page::Files && view.selected >= first)
-        action = buttons[view.selected].glyph == Folder ? ru("Открыть", "Open") : ru("Скачать", "Download");
+        action = cloud.at(view.offset + view.selected - first).dir ? ru("Открыть", "Open")
+                                                                   : ru("Скачать", "Download");
     if (p == Page::Confirm)
         action = view.selected ? ru("Да", "Yes") : ru("Отмена", "Cancel");
     if (!buttons.empty())
         hint(48, "A", action, Input::Accept);
-    if (p == Page::Home) {
-        icon(Up, 247, 658, 21, t.muted);
-        icon(Down, 247, 678, 21, t.muted);
-        icon(Left, 234, 668, 21, t.muted);
-        icon(Right, 260, 668, 21, t.muted);
-        text(295, 680, ru("Навигация", "Move"), t.ink, Small);
-    } else
-        hint(242, "B", backCaption, Input::Back);
-    if (p != Page::Confirm)
-        hint(496, "X", p == Page::Menu ? ru("Закрыть", "Close") : ru("Действия", "Actions"), Input::Context);
+    if (p == Page::Home && cfg.cats.empty())
+        text(242, 680, ru("Стик · Навигация", "Stick · Move"), t.muted, Small, 200);
+    else
+        hint(242, "B",
+             reordering        ? ru("Готово", "Done")
+             : p == Page::Home ? (view.selected >= 2 ? ru("К меню", "Menu") : ru("К папкам", "Folders"))
+                               : backCaption,
+             Input::Back);
+    if (p != Page::Confirm && p != Page::Choice && p != Page::Events && !reordering)
+        hint(443, "X",
+             p == Page::Menu                      ? ru("Закрыть", "Close")
+             : p == Page::Home || p == Page::Game ? ru("Свойства", "Properties")
+                                                  : ru("Действия", "Actions"),
+             Input::Context);
+    if (p == Page::Files)
+        hint(623, "Y", ru("Метка", "Mark"), Input::Mark);
     if (p != Page::Confirm && !exit)
         hint(1086, "-", ru("Выход", "Exit"), Input::Exit);
     if (total > capacity && capacity > 0) {
-        int pages = (total + capacity - 1) / capacity;
-        hint(755, "L", "", Input::Prev);
-        text(873, 680, std::to_string(view.offset / capacity + 1) + " / " + std::to_string(pages), t.ink,
-             Small, 145, 1);
-        hint(957, "R", "", Input::Next);
+        int position = view.offset + std::max(0, view.selected - first) + 1;
+        hint(792, "L", "", Input::Prev);
+        text(873, 680, std::to_string(position) + " / " + std::to_string(total), t.ink, Small, 145, 1);
+        hint(975, "R", "", Input::Next);
     } else if (p == Page::Limit) {
         icon(Left, 786, 668, 24, t.muted);
         icon(Right, 924, 668, 24, t.muted);
         text(867, 680, ru("Число", "Value"), t.muted, Small, 110, 1);
     }
     S hintLine = status;
-    if (hintLine.empty() && p == Page::Settings)
-        hintLine = ru("Чтобы забыть пароль, открой меню действий кнопкой X.",
-                      "Open the X menu to forget the saved password.");
+    if (p == Page::Settings) {
+        if (hintLine.empty() && !release.empty())
+            hintLine = ru("Последний релиз GitHub · ", "Latest on GitHub · ") + release;
+        text(389, 617, hintLine, error ? t.alert : t.mint, Small, 835);
+        return;
+    }
+    if (p == Page::Menu || p == Page::Choice)
+        return;
+    if (p == Page::Files && !marks.empty() && hintLine.empty())
+        hintLine = ru("Выбрано · ", "Selected · ") + std::to_string(marks.size());
     if (hintLine.empty() && p == Page::Game)
         hintLine = ru("Перед синхронизацией закрой игру на обоих устройствах.",
                       "Close the game on both devices before syncing.");
-    if (hintLine.empty() && p == Page::Browser)
-        hintLine = ru("B поднимает на уровень выше. X открывает меню действий.",
-                      "B goes up a level. X opens browser actions.");
-    if (hintLine.empty() && p == Page::Home)
-        hintLine = ru("Крестовина или стик для навигации   ·   X открывает меню действий",
-                      "D-pad or stick to move   ·   X opens the actions menu");
+    if (p == Page::Home && reordering)
+        hintLine = ru("Перемещение · выбери место стрелками, затем нажми A",
+                      "Reordering · move with the D-pad and finish with A");
+    if (hintLine.empty() && p == Page::Home && view.selected >= 2 &&
+        view.offset + view.selected - 2 < int(cfg.cats.size())) {
+        auto& item = cfg.cats[view.offset + view.selected - 2];
+        hintLine = item.name + "   ·   " +
+                   (!item.notes.empty()        ? item.notes
+                    : item.localPath().empty() ? ru("Указать путь на SD", "Choose an SD path")
+                                               : item.localPath());
+    }
     text(49, 615, hintLine, status.empty() ? t.muted : error ? t.alert : t.mint, Small, 1182);
 }
-void App::render() {
-    t = themes[cfg.theme];
+void App::paint() {
     buttons.clear();
     targets.clear();
     first = capacity = total = 0;
     columns = 1;
-    frame();
     build();
     view.selected = std::clamp(view.selected, 0, std::max(0, int(buttons.size()) - 1));
-    for (int i = 0; i < int(buttons.size()); i++)
-        drawButton(buttons[i], i == view.selected);
+    int offset = 0, step = 0;
+    Uint32 elapsed = SDL_GetTicks() - scrollStart;
+    if (slide && scrollPage == view.page && cfg.animate && elapsed < 100 &&
+        first + columns < int(buttons.size())) {
+        float left = 1 - elapsed / 100.f;
+        step = buttons[first + columns].r.y - buttons[first].r.y;
+        offset = int(slide * left * left * step);
+        dirty = true;
+    } else if (view.page == scrollPage)
+        slide = 0;
+    for (int i = 0; i < int(buttons.size()); i++) {
+        auto b = buttons[i];
+        if (offset && i == first) {
+            SDL_Rect clip{0, b.r.y - 5, 1280, step * (capacity / columns)};
+            SDL_RenderSetClipRect(renderer, &clip);
+            for (auto old : departing) {
+                old.r.y += offset - slide * step;
+                drawButton(old, false);
+            }
+        }
+        if (capacity && i >= first)
+            b.r.y += offset;
+        drawButton(b, i == view.selected);
+    }
+    SDL_RenderSetClipRect(renderer, nullptr);
     if (view.page == Page::New)
         icon(Check, newGame ? 568 : 1169, 304, 33, t.mint);
+}
+void App::render() {
+    dirty = false;
+    t = themes[cfg.theme];
+    frame();
+    if (view.page == Page::Menu || view.page == Page::Choice) {
+        auto top = view;
+        view = top.page == Page::Menu ? beforeMenu : beforeChoice;
+        paint();
+        view = top;
+    }
+    paint();
     footer();
     present();
-    dirty = false;
 }
 } // namespace app

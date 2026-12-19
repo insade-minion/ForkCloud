@@ -2,24 +2,38 @@ name: Build Switch NRO
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches: [main, master, chronova-0.3.0]
 permissions:
   contents: read
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libxml2-dev libminizip-dev libssl-dev libsdl2-dev libsdl2-ttf-dev libpng-dev libjpeg-dev fonts-dejavu-core
+      - name: Exercise local HTTPS WebDAV, settings, images and SDL navigation
+        env:
+          FC_TEST_FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          NO_PROXY: localhost,127.0.0.1
+        run: python3 tests/run.py
   build:
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:20260219
     steps:
       - uses: actions/checkout@v4
       - name: Install libraries
-        run: dkp-pacman -S --needed --noconfirm switch-dev switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-curl switch-libxml2 switch-zlib
+        run: dkp-pacman -S --needed --noconfirm switch-dev switch-pkg-config switch-sdl2 switch-sdl2_ttf switch-curl switch-libxml2 switch-zlib switch-libpng switch-libjpeg-turbo
       - name: Build
         run: |
           make -j2
-          test -s ForkCloud.nro
-          test "$(dd if=ForkCloud.nro bs=1 skip=16 count=4 2>/dev/null)" = NRO0
+          test -s ChroNova.nro
+          test "$(dd if=ChroNova.nro bs=1 skip=16 count=4 2>/dev/null)" = NRO0
       - uses: actions/upload-artifact@v4
         with:
-          name: ForkCloud-Switch
-          path: ForkCloud.nro
+          name: ChroNova-Switch
+          path: ChroNova.nro
           if-no-files-found: error

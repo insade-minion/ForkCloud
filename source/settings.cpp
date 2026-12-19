@@ -12,18 +12,49 @@ ReadResult readSettings(const S& file, Config& cfg) {
     Config c;
     auto& a = c.account;
     S version, token;
-    if (!(in >> version) || (version != "FC1" && version != "FC2") ||
+    if (!(in >> version) || (version != "FC1" && version != "FC2" && version != "CN3") ||
         !(in >> std::quoted(a.url) >> std::quoted(a.email) >> a.remember >> std::quoted(token)))
         throw Error("Invalid settings.txt");
-    const bool legacy = version == "FC1";
-    if (!legacy && (!(in >> c.theme >> c.grid >> c.russian >> c.limit) || c.theme < 0 || c.theme >= 3 ||
-                    c.limit < 1 || c.limit > MaxLimit))
+    const bool legacy = version == "FC1", modern = version == "CN3";
+    if (!legacy && (!(in >> c.theme >> c.grid >> c.russian >> c.limit) || c.theme < 0 ||
+                    c.theme >= (modern ? 5 : 3) || c.limit < 1 || c.limit > MaxLimit))
         throw Error("Invalid preferences");
+    if (modern) {
+        unsigned n = 0;
+        if (!(in >> std::quoted(c.wallpaper) >> c.shade >> c.opacity >> c.animate >> c.smart >> c.log >>
+              c.vibrate >> c.sort >> n) ||
+            c.shade < 0 || c.shade > 100 || c.opacity < 20 || c.opacity > 100 || c.sort < 0 || c.sort > 2 ||
+            n > 50)
+            throw Error("Invalid ChroNova preferences");
+        for (unsigned i = 0; i < n; ++i) {
+            S event;
+            if (!(in >> std::quoted(event)))
+                throw Error("Invalid history");
+            c.events.push_back(event);
+        }
+    }
     while (in >> std::ws && !in.eof()) {
         Catalog item{};
         if (!(in >> std::quoted(item.name) >> item.game >> std::quoted(item.path)) ||
             (!legacy && !(in >> std::quoted(item.lastSync))) || !safeName(item.name))
             throw Error("Invalid catalog settings");
+        if (modern) {
+            size_t count;
+            if (!(in >> std::quoted(item.digest) >> std::quoted(item.cover) >> item.limit >> item.profiles >>
+                  std::quoted(item.active) >> std::quoted(item.notes) >> count) ||
+                item.limit < 0 || item.limit > MaxLimit ||
+                (!item.active.empty() && (!item.profiles || !item.game)))
+                throw Error("Invalid catalog details");
+            for (size_t j = 0; j < count; ++j) {
+                Profile slot;
+                if (!(in >> std::quoted(slot.name) >> std::quoted(slot.path) >> std::quoted(slot.lastSync) >>
+                      std::quoted(slot.digest)) ||
+                    !safeName(slot.name))
+                    throw Error("Invalid profile");
+                item.slots.push_back(std::move(slot));
+            }
+            item.selected();
+        }
         c.cats.push_back(std::move(item));
     }
     if (in.bad())
@@ -51,13 +82,24 @@ void writeSettings(const S& file, const Config& cfg) {
     const S token = a.remember && a.complete() ? sealPassword(a) : S{};
     const S temp = file + ".tmp", old = file + ".old";
     std::ofstream out(temp, std::ios::trunc);
-    out << "FC2\n"
+    out << "CN3\n"
         << std::quoted(a.url) << ' ' << std::quoted(a.email) << ' ' << a.remember << ' ' << std::quoted(token)
         << '\n'
         << cfg.theme << ' ' << cfg.grid << ' ' << cfg.russian << ' ' << cfg.limit << '\n';
-    for (const auto& c : cfg.cats)
+    out << std::quoted(cfg.wallpaper) << ' ' << cfg.shade << ' ' << cfg.opacity << ' ' << cfg.animate << ' '
+        << cfg.smart << ' ' << cfg.log << ' ' << cfg.vibrate << ' ' << cfg.sort << ' ' << cfg.events.size()
+        << '\n';
+    for (const auto& event : cfg.events)
+        out << std::quoted(event) << '\n';
+    for (const auto& c : cfg.cats) {
         out << std::quoted(c.name) << ' ' << c.game << ' ' << std::quoted(c.path) << ' '
-            << std::quoted(c.lastSync) << '\n';
+            << std::quoted(c.lastSync) << ' ' << std::quoted(c.digest) << ' ' << std::quoted(c.cover) << ' '
+            << c.limit << ' ' << c.profiles << ' ' << std::quoted(c.active) << ' ' << std::quoted(c.notes)
+            << ' ' << c.slots.size() << '\n';
+        for (const auto& slot : c.slots)
+            out << std::quoted(slot.name) << ' ' << std::quoted(slot.path) << ' '
+                << std::quoted(slot.lastSync) << ' ' << std::quoted(slot.digest) << '\n';
+    }
     out.close();
     if (!out) {
         std::remove(temp.c_str());

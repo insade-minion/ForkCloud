@@ -46,12 +46,23 @@ enum Icon {
     Clock,
     Info,
     Close,
+    Pencil,
+    Trash,
+    Nova,
+    Drive,
+    Mega,
+    Dropbox,
+    KoofrIcon,
     Exit
 };
 enum Font { Small, Body, Label, Heading };
 void init(SDL_Renderer*, const void* data, int bytes);
+extern SDL_Renderer* renderer;
 void finish();
-void box(SDL_Rect r, Color c, int radius = 0);
+void clearImages();
+bool picture(const S& path, SDL_Rect);
+
+void box(SDL_Rect r, Color c, int radius = 0, int alpha = 255);
 void icon(Icon kind, int x, int y, int size, Color c);
 void text(int x, int y, const S& value, Color color, Font f = Body, int width = 1150, int align = 0);
 int measure(const S&, Font f);
