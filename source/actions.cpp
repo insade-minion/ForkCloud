@@ -75,7 +75,7 @@ void App::profiles() {
             S p = join(path, name);
             if (dav->present(p))
                 throw Error("Profile already exists");
-            dav->mk(p);
+            dav->createDirectory(p);
         } else if (i > create) {
             confirm(ru("Вернуться к основному профилю?", "Return to default profile?"),
                     ru("Другие профили и архивы сохранятся.", "Other profiles and backups will be kept."),
@@ -122,11 +122,11 @@ static void trash(Dav& dav, const S& source) {
     auto dest = join(bin, uniqueId());
     while (dav.present(dest))
         dest = join(bin, uniqueId());
-    dav.mk(dest);
+    dav.createDirectory(dest);
     dav.move(source, join(dest, source.substr(source.rfind('/') + 1)));
 }
 void App::folderActions(const std::function<void(S, Icon, Action)>& option) {
-    option(ru("Переименовать", "Rename"), Code, [this] {
+    option(ru("Переименовать", "Rename"), Pencil, [this] {
         S name = catName;
         if (!keyboard(ru("Название каталога", "Catalog name"), name) || name == catName)
             return;
@@ -177,7 +177,7 @@ void App::folderActions(const std::function<void(S, Icon, Action)>& option) {
         if (keyboard(ru("Заметка", "Note"), n))
             editCat([&](Catalog& c) { c.notes = n; });
     });
-    option(ru("Удалить в корзину", "Move to trash"), Close, [this] {
+    option(ru("Удалить в корзину", "Move to trash"), Trash, [this] {
         confirm(
             ru("Убрать каталог из облачных папок?", "Remove catalog from cloud folders?"), catName,
             [this] {
@@ -240,7 +240,7 @@ void App::fileActions(const std::function<void(S, Icon, Action)>& option) {
                 marks.insert(name);
         });
     if (names.size() == 1)
-        option(ru("Переименовать", "Rename"), Code, [this, n = names.front()] {
+        option(ru("Переименовать", "Rename"), Pencil, [this, n = names.front()] {
             S next = n;
             if (!keyboard(ru("Новое имя", "New name"), next) || next == n)
                 return;
@@ -261,7 +261,7 @@ void App::fileActions(const std::function<void(S, Icon, Action)>& option) {
                        message(ru("Открой папку назначения и выбери «Вставить»",
                                   "Choose Paste in the destination folder"));
                    });
-        option(ru("В корзину", "Move to trash"), Close, [this, names] {
+        option(ru("В корзину", "Move to trash"), Trash, [this, names] {
             confirm(ru("Переместить в ChroNova-Trash?", "Move to ChroNova-Trash?"),
                     names.size() == 1 ? names.front()
                                       : ru("Объектов · ", "Items · ") + std::to_string(names.size()),

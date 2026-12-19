@@ -86,6 +86,7 @@ class Dav {
     std::vector<Entry> list(const S&);
     bool present(const S&);
     void mk(const S&);
+    void createDirectory(const S&);
     void del(const S&);
     void move(const S&, const S&);
     void put(const S&, const S&);

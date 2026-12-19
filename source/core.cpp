@@ -539,6 +539,9 @@ void Dav::mk(const S& p) {
     if (!present(p))
         request("MKCOL", p);
 }
+void Dav::createDirectory(const S& p) {
+    request("MKCOL", p);
+}
 void Dav::del(const S& p) {
     request("DELETE", p, nullptr, {}, {}, true);
 }
@@ -676,6 +679,8 @@ bool Sync::publish(const S& cat, const S& path) {
         tmp = join(work, "job_" + uniqueId());
     } while (exists(tmp));
     mkdirs(tmp);
+    S next, part;
+    bool ownsStage = false;
     try {
         const S old = join(tmp, "old"), zip = join(tmp, "backup.zip");
         result = treeHash(path);
@@ -689,10 +694,11 @@ bool Sync::publish(const S& cat, const S& path) {
                 return false; // No replacement, duplicate ZIP, or history pruning.
             }
         }
-        S next;
         do {
             next = join(cat, "_incoming_" + uniqueId());
         } while (d.present(next));
+        d.createDirectory(next);
+        ownsStage = true;
         d.uploadTree(next, path, smart && had ? cur : S{}, smart && had ? old : S{});
         const S verified = join(tmp, "verified");
         d.downloadTree(next, verified);
@@ -706,20 +712,27 @@ bool Sync::publish(const S& cat, const S& path) {
                 do {
                     backup = join(join(cat, "backups"), "Save_" + uniqueId() + ".zip");
                 } while (d.present(backup) || d.present(backup + ".part"));
-                d.put(backup + ".part", zip);
+                part = backup + ".part";
+                d.put(part, zip);
                 S checkZip = join(tmp, "verify.zip");
                 d.get(backup + ".part", checkZip);
                 if (fileHash(zip) != fileHash(checkZip))
                     throw Error("Backup SHA-256 mismatch");
-                d.move(backup + ".part", backup);
+                // Promote the archive only after the conflict recheck below.
             }
             // Catch edits made by a second device while preparing the replacement.
             d.downloadTree(cur, verified);
             if (treeHash(verified) != previous)
                 throw Error("Cloud changed during upload");
+            if (!part.empty()) {
+                d.move(part, part.substr(0, part.size() - 5));
+                part.clear();
+            }
             d.move(cur, prev);
         }
         try {
+            // A lost response from MOVE is ambiguous. Never clean up an uncertain commit.
+            ownsStage = false;
             d.move(next, cur);
         } catch (...) {
             if (had) {
@@ -737,6 +750,18 @@ bool Sync::publish(const S& cat, const S& path) {
         removeTree(tmp);
         return true;
     } catch (...) {
+        if (ownsStage) {
+            try {
+                d.del(next);
+            } catch (...) {
+            }
+        }
+        if (!part.empty()) {
+            try {
+                d.del(part);
+            } catch (...) {
+            }
+        }
         try {
             removeTree(tmp);
         } catch (...) {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iomanip>
 #include "mock/switch.h"
 #include "../source/app.hpp"
@@ -145,11 +146,24 @@ struct UITest {
             assert(ui.buttons[0].r.x > 750);
             press(Input::Back);
             assert(ui.view.page == Page::Home && ui.view.selected == 2);
+            ui.touch(345, 235, true);
+            ui.render();
+            assert(ui.view.page == Page::Menu && ui.catName == "Majora's Mask");
+            press(Input::Back);
+            assert(ui.view.selected == 3);
+            ui.view.selected = 2;
             ui.cfg.cats.resize(6);
             ui.cfg.cats[0].cover = "icon.jpg";
             ui.render();
             snapshot(surface, "cover");
             assert(picture("icon.jpg", {0, 0, 208, 110}));
+            assert(!picture("Makefile", {0, 0, 208, 110}));
+            ui.imageMode = 1;
+            ui.beforeBrowser = ui.view;
+            ui.chooseLocal("icon.jpg");
+            ui.render();
+            assert(ui.cfg.wallpaper == "icon.jpg");
+            ui.cfg.wallpaper.clear();
             tap(1100, 130);
             assert(ui.view.page == Page::Settings);
             snapshot(surface, "settings");
@@ -219,9 +233,19 @@ struct UITest {
 
             ui.touch(300, 468);
             ui.render();
+            assert(ui.view.page == Page::Choice);
+            ui.input(ui.draft.remember ? Input::Up : Input::Down);
+            ui.render();
+            ui.input(Input::Accept);
+            ui.render();
             assert(readSettings(file, cfg) == ReadResult::Ready && !cfg.account.remember &&
                    cfg.account.password.empty());
             ui.touch(300, 468);
+            ui.render();
+            assert(ui.view.page == Page::Choice);
+            ui.input(ui.draft.remember ? Input::Up : Input::Down);
+            ui.render();
+            ui.input(Input::Accept);
             ui.render();
             assert(readSettings(file, cfg) == ReadResult::Ready && cfg.account.remember &&
                    cfg.account.password == pass);
@@ -238,6 +262,11 @@ struct UITest {
             assert(readSettings(file, cfg) == ReadResult::Ready && cfg.account.password.empty() &&
                    !cfg.account.remember);
             ui.touch(300, 468);
+            ui.render();
+            assert(ui.view.page == Page::Choice);
+            ui.input(ui.draft.remember ? Input::Up : Input::Down);
+            ui.render();
+            ui.input(Input::Accept);
             ui.render();
             answer = pass;
             ui.touch(300, 390);
@@ -307,6 +336,99 @@ struct UITest {
             assert(retained);
             assert(readSettings(file, cfg) == ReadResult::Ready);
             assert(cfg.cats.back().path == dest);
+            auto key = [&](Input k) {
+                ui.input(k);
+                ui.render();
+                if (ui.error)
+                    std::cerr << ui.status << std::endl;
+                assert(!ui.error);
+            };
+            auto act = [&](const S& label) {
+                key(Input::Context);
+                auto i = std::find_if(ui.buttons.begin(), ui.buttons.end(),
+                                      [&](const Button& b) { return b.label.rfind(label, 0) == 0; });
+                assert(i != ui.buttons.end());
+                ui.view.selected = int(i - ui.buttons.begin());
+                key(Input::Accept);
+            };
+            ui.view.selected = 3;
+            answer = "renamed.txt";
+            act("Rename");
+            assert(d.present("ForkCloud/UI files/renamed.txt"));
+            d.mk("ForkCloud/UI files/sub");
+            d.put("ForkCloud/UI files/other.txt", src);
+            ui.refreshFiles("");
+            ui.render();
+            ui.view.selected = 4;
+            key(Input::Mark);
+            key(Input::Down);
+            key(Input::Mark);
+            assert(ui.marks.size() == 2);
+            act("Copy");
+            ui.view.selected = 3;
+            key(Input::Accept);
+            act("Paste");
+            assert(ui.cloud.size() == 2);
+            key(Input::Back);
+            assert(ui.view.selected == 3);
+            key(Input::Accept);
+            ui.view.selected = 3;
+            key(Input::Mark);
+            act("Move to trash");
+            assert(ui.view.page == Page::Confirm);
+            key(Input::Right);
+            key(Input::Accept);
+            assert(ui.cloud.size() == 1 && !d.list("ChroNova-Trash").empty());
+            key(Input::Back);
+            key(Input::Back);
+            assert(ui.view.page == Page::Home);
+            auto index = ui.view.offset + ui.view.selected - 2;
+            assert(ui.cfg.cats[index].name == "UI files");
+            act("Reorder");
+            key(Input::Up);
+            key(Input::Accept);
+            ui.refresh(ui.cfg, d);
+            assert(ui.cfg.cats[index - 1].name == "UI files");
+            ui.newName = "UI game";
+            ui.newGame = true;
+            ui.newProfiles = true;
+            ui.createCatalog();
+            ui.render();
+            key(Input::Accept);
+            assert(ui.cat().game && ui.cat().profiles);
+            answer = "Player 2";
+            key(Input::Right);
+            key(Input::Accept);
+            key(Input::Down);
+            key(Input::Accept);
+            assert(ui.cat().active == "Player 2" && ui.cat().path.empty());
+            ui.pickingPath = true;
+            ui.beforeBrowser = ui.view;
+            ui.chooseLocal(dest);
+            ui.render();
+            ui.performSync(true, "");
+            assert(!ui.cat().baseline().empty() && ui.cat().path.empty());
+            assert(d.present("ForkCloud/UI game/_game/profiles/Player 2/current/test.txt"));
+            assert(!d.present("ForkCloud/UI game/current"));
+            ui.render();
+            snapshot(surface, "profile");
+            assert(readSettings(file, cfg) == ReadResult::Ready);
+            assert(cfg.cats.back().localPath() == dest && cfg.cats.back().active == "Player 2");
+            assert(!cfg.events.empty());
+            ui.profiles();
+            ui.render();
+            key(Input::Up);
+            key(Input::Accept);
+            assert(ui.cat().active.empty() && ui.cat().localPath().empty());
+            key(Input::Back);
+            answer = "Updated game";
+            act("Rename");
+            assert(ui.catName == "Updated game" && d.present("ForkCloud/Updated game/_game"));
+            act("Move to trash");
+            key(Input::Back);
+            assert(d.present("ForkCloud/Updated game"));
+            std::cout << "PASS: multi-select, COPY, trash, folder order, rename, profiles, profile sync and "
+                         "reload\n";
         }
         std::cout << "PASS: settings migration, token binding, failure paths, automatic login, themes, "
                      "layout, language, retention confirmation, touch, controller, sign out\n";

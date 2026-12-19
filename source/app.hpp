@@ -62,7 +62,8 @@ class App {
     bool cutting = false, perGame = false, newProfiles = false;
     int tab = 0, imageMode = 0;
     bool services = false;
-    S choiceTitle;
+    S choiceTitle, release;
+    void checkRelease();
     std::vector<S> choices;
     std::function<void(int)> choose;
     Uint32 menuStart = 0, scrollStart = 0;
@@ -153,7 +154,7 @@ class App {
     void start();
     void render();
     void input(Input k);
-    void touch(int x, int y);
+    void touch(int x, int y, bool hold = false);
     void swipe(int rows);
     bool vibration() const { return cfg.vibrate; }
 #ifdef FC_TEST

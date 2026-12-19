@@ -80,7 +80,7 @@ int main(int, char**) {
         client.start();
         int startX = 0, startY = 0, lastY = 0;
         bool dragged = false;
-        Uint32 repeatAt = 0;
+        Uint32 repeatAt = 0, touchStart = 0;
         u64 held = 0;
         bool touched = false;
         using app::Input;
@@ -131,6 +131,7 @@ int main(int, char**) {
             else if (now) {
                 int x = ts.touches[0].x, y = ts.touches[0].y;
                 if (!touched) {
+                    touchStart = tick;
                     startX = x;
                     startY = lastY = y;
                     dragged = false;
@@ -143,7 +144,7 @@ int main(int, char**) {
                     }
                 }
             } else if (touched && !dragged)
-                client.touch(startX, startY);
+                client.touch(startX, startY, tick - touchStart >= 480);
             if (k && now)
                 dragged = true;
             touched = now;

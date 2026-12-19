@@ -141,6 +141,17 @@ struct Glyph {
     }
     void draw(Icon kind) {
         switch (kind) {
+        case Pencil:
+            path({7, 40, 10, 29, 33, 6, 42, 15, 19, 38, 7, 40});
+            stroke(27, 12, 36, 21);
+            break;
+        case Trash:
+            path({10, 12, 13, 41, 35, 41, 38, 12});
+            stroke(6, 12, 42, 12);
+            path({17, 11, 17, 6, 31, 6, 31, 11});
+            stroke(20, 19, 20, 34);
+            stroke(28, 19, 28, 34);
+            break;
         case Nova:
             ring(12, 28, 8.5, 3.8, 90, 272);
             ring(25, 21, 13, 3.8, 188, 299);

@@ -6,6 +6,20 @@ on:
 permissions:
   contents: read
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev libxml2-dev libminizip-dev libssl-dev libsdl2-dev libsdl2-ttf-dev libpng-dev libjpeg-dev fonts-dejavu-core
+      - name: Exercise local HTTPS WebDAV, settings, images and SDL navigation
+        env:
+          FC_TEST_FONT: /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          NO_PROXY: localhost,127.0.0.1
+        run: python3 tests/run.py
   build:
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:20260219

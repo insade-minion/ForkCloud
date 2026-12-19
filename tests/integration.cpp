@@ -64,6 +64,81 @@ static void retentionTests(Dav& d, const S& root, const S& work) {
     std::cout << "PASS: no duplicate saves, nested binary changes, safe limit reduction, independent "
                  "histories, unrelated ZIP preserved\n";
 }
+static void safetyTests(Dav& d, const S& root, const S& work) {
+    d.list("ForkCloud");
+    assert(d.available == 1073741824 && d.used == 7340032);
+    S cat = "ForkCloud/Separate", dir = join(root, "secondary"), save = join(dir, "save.dat"),
+      temp = join(work, "other");
+    mkdirs(dir);
+    write(save, "base");
+    write(join(dir, "stable"), "unchanged");
+    Sync s(d, work);
+    assert(s.publish(cat, dir));
+    s.baseline = s.result;
+    write(save, "local");
+    write(temp, "other");
+    d.put(cat + "/current/save.dat", temp);
+    for (bool upload : {true, false}) {
+        bool conflict = false;
+        try {
+            if (upload)
+                s.publish(cat, dir);
+            else
+                s.load(cat, dir);
+        } catch (const Conflict& c) {
+            conflict = true;
+            assert(c.local != c.cloud);
+        }
+        assert(conflict && read(save) == "local" && s.history(cat).empty());
+    }
+    try {
+        s.publish(cat, dir);
+        assert(false);
+    } catch (const Conflict& c) {
+        s.approvedCloud = c.cloud;
+        s.approvedLocal = c.local;
+    }
+    write(save, "edit after prompt");
+    try {
+        s.publish(cat, dir);
+        assert(false);
+    } catch (const Error&) {
+    }
+    write(save, "local");
+    bool copied = false;
+    progress = [&](const S& op) {
+        if (op == "COPY " + cat + "/current/stable")
+            copied = true;
+    };
+    assert(s.publish(cat, dir) && copied);
+    progress = [](const S&) {};
+    assert(s.history(cat).size() == 1);
+    Sync verify(d, work);
+    write(save, "BAD_STORE");
+    try {
+        verify.publish(cat, dir);
+        assert(false);
+    } catch (const Error& e) {
+        assert(S(e.what()).find("SHA-256") != S::npos);
+    }
+    d.get(cat + "/current/save.dat", temp);
+    assert(read(temp) == "local");
+    cancelRequested = []() { return true; };
+    try {
+        verify.load(cat, dir);
+        assert(false);
+    } catch (const Error& e) {
+        assert(S(e.what()) == "Transfer cancelled");
+    }
+    cancelRequested = {};
+    assert(read(save) == "BAD_STORE");
+    write(temp, "0123456789");
+    d.mk("ForkCloud/Range");
+    d.put("ForkCloud/Range/resume.txt", temp);
+    d.downloadTree("ForkCloud/Range", join(root, "range"));
+    assert(read(join(root, "range/resume.txt")) == "0123456789");
+    std::cout << "PASS: quotas, conflict recheck, server COPY, bad stored bytes, cancellation, ETag resume\n";
+}
 int main(int argc, char** argv) {
     assert(argc == 4);
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -134,6 +209,7 @@ int main(int argc, char** argv) {
     d.get("ForkCloud/Files/file1.cfg", join(work, "regular"));
     assert(read(join(work, "regular")) == "v2");
     retentionTests(d, root, work);
+    safetyTests(d, root, work);
     curl_global_cleanup();
     std::cout << "PASS: ZIP round-trip, UTF-8 filenames, upload/download, 10 backup retention, newest/oldest "
                  "restore, local recovery, ordinary files, failed upload/download protection\n";

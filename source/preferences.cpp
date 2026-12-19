@@ -1,7 +1,37 @@
 #include "app.hpp"
 #include <algorithm>
+#include <curl/curl.h>
 namespace app {
 static const std::vector<S> providers{"Koofr", "WebDAV", "Google Drive", "MEGA", "Dropbox"};
+// This request never uses the WebDAV client, credentials or user paths.
+void App::checkRelease() {
+    progress("GitHub · ChroNova-NX");
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> h(curl_easy_init(), curl_easy_cleanup);
+    if (!h)
+        throw Error("curl init failed");
+    constexpr const char* url = "https://github.com/insade-minion/ForkCloud/releases/latest";
+    curl_easy_setopt(h.get(), CURLOPT_URL, url);
+    curl_easy_setopt(h.get(), CURLOPT_NOBODY, 1L);
+    curl_easy_setopt(h.get(), CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(h.get(), CURLOPT_USERAGENT, "ChroNova-NX/0.3.0");
+    curl_easy_setopt(h.get(), CURLOPT_TIMEOUT, 12L);
+    char* location = nullptr;
+    auto rc = curl_easy_perform(h.get());
+    curl_easy_getinfo(h.get(), CURLINFO_REDIRECT_URL, &location);
+    if (rc != CURLE_OK)
+        throw Error(ru("Не удалось проверить релизы", "Could not check releases"));
+    const S prefix = "https://github.com/insade-minion/ForkCloud/releases/tag/";
+    if (!location || S(location).rfind(prefix, 0) != 0) {
+        message(ru("Не найден опубликованный стабильный релиз", "No stable release found"));
+        return;
+    }
+    S tag = S(location).substr(prefix.size());
+    if (tag.empty() || tag.size() > 64 ||
+        tag.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != S::npos)
+        throw Error("Invalid release tag");
+    release = tag;
+    message(ru("Последний релиз GitHub · ", "Latest on GitHub · ") + release);
+}
 void App::serviceButton(int i) {
     auto& b = buttons.back();
     const Icon logos[] = {KoofrIcon, Earth, Drive, Mega, Dropbox};

@@ -46,6 +46,8 @@ enum Icon {
     Clock,
     Info,
     Close,
+    Pencil,
+    Trash,
     Nova,
     Drive,
     Mega,
