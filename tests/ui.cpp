@@ -22,6 +22,17 @@ static void snapshot(SDL_Surface* surface, const S& name) {
         assert(!SDL_SaveBMP(surface, join(dir, name + ".bmp").c_str()));
 }
 struct UITest {
+    static void tapLogin(App& ui, SDL_Surface* surface) {
+        ui.touch(600, 222);
+        ui.render();
+        assert(ui.view.page == Page::Choice);
+        snapshot(surface, "services");
+        auto old = ui.draft;
+        ui.touch(640, 350);
+        ui.render();
+        assert(ui.view.page == Page::Login && ui.draft.sameIdentity(old) &&
+               ui.draft.password == old.password);
+    }
     static void run(SDL_Surface* surface, S root, S url, S cert) {
         S file = join(root, "settings.txt");
         mkdirs(root);
@@ -32,6 +43,10 @@ struct UITest {
         Config old;
         assert(readSettings(file, old) == ReadResult::Legacy);
         assert(old.account.password == pass && old.cats[0].path == "sdmc:/switch/Test/save");
+        std::ofstream(file) << "FC2\n"
+                            << std::quoted(url) << " \"test\" 1 " << std::quoted(sealPassword(old.account))
+                            << "\n0 1 1 10\n\"Game\" 1 \"sdmc:/switch/Test/save\" \"\"\n";
+        assert(readSettings(file, old) == ReadResult::Ready && old.account.password == pass);
         writeSettings(file, old);
         assert(read(file).find(pass) == S::npos);
         S token = sealPassword(old.account);
@@ -99,22 +114,61 @@ struct UITest {
             press(Input::Back);
             press(Input::Back);
             assert(ui.view.page == Page::Home);
-            ui.cfg.cats.push_back({"Other", false, ""});
+            for (int i = 0; i < 15; i++)
+                ui.cfg.cats.push_back({"Other " + std::to_string(i), false, ""});
             ui.render();
-            press(Input::Next);
-            assert(ui.view.offset == 6);
+            press(Input::Down);
+            assert(ui.view.offset == 0 && ui.view.selected == 7);
+            press(Input::Down);
+            assert(ui.view.offset == 5 && ui.view.selected == 7);
+            press(Input::Down);
+            assert(ui.view.offset == 10 && ui.view.selected == 7);
+            press(Input::Down);
+            assert(ui.view.offset == 15 && ui.view.selected == 7);
+            press(Input::Down);
+            assert(ui.view.offset == 15 && ui.view.selected == 7);
+            press(Input::Context);
+            assert(ui.view.page == Page::Menu);
+            press(Input::Back);
+            assert(ui.view.offset == 15 && ui.view.selected == 7);
+            press(Input::Prev);
+            assert(ui.view.offset == 5);
             press(Input::Prev);
             assert(!ui.view.offset);
+            ui.view.selected = 2;
+            ui.slide = 0;
+            ui.render();
+            press(Input::Context);
+            ui.menuStart -= 300;
+            ui.render();
+            snapshot(surface, "properties");
+            assert(ui.buttons[0].r.x > 750);
+            press(Input::Back);
+            assert(ui.view.page == Page::Home && ui.view.selected == 2);
+            ui.cfg.cats.resize(6);
+            ui.cfg.cats[0].cover = "icon.jpg";
+            ui.render();
+            snapshot(surface, "cover");
+            assert(picture("icon.jpg", {0, 0, 208, 110}));
             tap(1100, 130);
             assert(ui.view.page == Page::Settings);
             snapshot(surface, "settings");
-            tap(400, 200);
+            tap(600, 265);
+            assert(ui.view.page == Page::Choice);
+            snapshot(surface, "dropdown");
+            press(Input::Down);
+            press(Input::Accept);
             assert(ui.cfg.theme == 1);
-            tap(400, 300);
+            tap(600, 507);
+            press(Input::Up);
+            press(Input::Accept);
             assert(!ui.cfg.grid);
-            tap(400, 380);
+            tap(600, 206);
+            press(Input::Up);
+            press(Input::Accept);
             assert(!ui.cfg.russian);
-            tap(400, 465);
+            tap(130, 420);
+            tap(620, 201);
             assert(ui.view.page == Page::Limit);
             snapshot(surface, "limit");
             press(Input::Left);
@@ -128,7 +182,10 @@ struct UITest {
             press(Input::Right);
             press(Input::Accept);
             assert(ui.cfg.limit == 9 && ui.view.page == Page::Settings);
-            tap(400, 200);
+            tap(140, 193);
+            tap(500, 267);
+            press(Input::Down);
+            press(Input::Accept);
             assert(ui.cfg.theme == 2);
             press(Input::Back);
             snapshot(surface, "list");
@@ -158,6 +215,8 @@ struct UITest {
             ui.showLogin();
             ui.render();
             snapshot(surface, "login");
+            tapLogin(ui, surface);
+
             ui.touch(300, 468);
             ui.render();
             assert(readSettings(file, cfg) == ReadResult::Ready && !cfg.account.remember &&

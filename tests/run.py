@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as t:
     subprocess.run([str(t/'test'),str(t/'local'),f'https://localhost:{srv.server_port}/dav/',str(t/'cert.pem')],check=True)
     if os.getenv('FC_TEST_FONT'):
         sdl=shlex.split(subprocess.check_output(['pkg-config','--cflags','--libs','sdl2'],text=True))
-        sources=[str(project/('source/'+s+'.cpp')) for s in ('app','core','images','integrity','ui','settings','vault')]
+        sources=[str(project/('source/'+s+'.cpp')) for s in ('preferences','actions','app','core','images','integrity','ui','settings','vault')]
         subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Wpedantic','-DFC_TEST','-I'+str(project/'tests/mock'),
             *sources,str(project/'tests/ui.cpp'),'-o',str(t/'ui'),*flags,*sdl,'-lSDL2_ttf','-lcrypto','-l:libpng16.so.16','-l:libjpeg.so.62'],check=True)
         subprocess.run([str(t/'ui'),str(t/'prefs'),f'https://localhost:{srv.server_port}/dav/',str(t/'cert.pem'),os.environ['FC_TEST_FONT']],check=True)

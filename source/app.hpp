@@ -2,13 +2,29 @@
 #include "ui.hpp"
 #include "settings.hpp"
 #include <memory>
+#include <map>
+#include <set>
 
 namespace app {
 using namespace fc;
 using namespace ui;
 using Action = std::function<void()>;
-enum class Page { Login, Home, Settings, New, Game, History, Files, Browser, Limit, Confirm, Menu };
-enum class Input { Accept, Back, Context, Prev, Next, Left, Right, Up, Down, Exit };
+enum class Page {
+    Login,
+    Home,
+    Settings,
+    New,
+    Game,
+    History,
+    Files,
+    Browser,
+    Limit,
+    Confirm,
+    Menu,
+    Choice,
+    Events
+};
+enum class Input { Accept, Back, Context, Prev, Next, Left, Right, Up, Down, Mark, Exit };
 enum class Field { Text, Password, Number };
 bool keyboard(const S& title, S& val, Field field = Field::Text);
 struct View {
@@ -22,6 +38,9 @@ struct Button {
     Action action;
     Color fill, tint;
     bool arrow;
+    bool dropdown = false, tile = false;
+    S cover{}, badge{};
+    Color badgeColor = 0;
 };
 class App {
     Config cfg;
@@ -36,6 +55,47 @@ class App {
     S status, prompt, detail, note, catName, cloudSub, browser, newName;
     bool error = false, newGame = true, pickingPath = false, signingIn = false;
     Action pending;
+    View beforeSettings, beforeNew, beforeLimit, beforeChoice, beforeEvents, beforeHistory;
+    std::map<S, View> sdPositions, filePositions;
+    std::set<S> marks;
+    std::vector<S> clipboard;
+    bool cutting = false, perGame = false, newProfiles = false;
+    int tab = 0, imageMode = 0;
+    bool services = false;
+    S choiceTitle;
+    std::vector<S> choices;
+    std::function<void(int)> choose;
+    Uint32 menuStart = 0, scrollStart = 0;
+    int slide = 0;
+    std::vector<Button> departing;
+    Page scrollPage = Page::Home;
+    int menuItem = -1;
+    void picker(S title, std::vector<S> items, int current, std::function<void(int)> action,
+                bool providers = false);
+    void showSettings();
+    void showLimit(bool custom);
+    void servicePicker();
+    void imagePicker(int type);
+    void profiles();
+    void editCat(const std::function<void(Catalog&)>& fn);
+    void fileActions(const std::function<void(S, Icon, Action)>& option);
+    void folderActions(const std::function<void(S, Icon, Action)>& option);
+    void mark();
+    void reorder(int direction);
+    bool reordering = false;
+    void sortFiles();
+    void logEvent(const S&);
+    void performSync(bool upload, S archive, S localHash = {}, S remoteHash = {});
+    int keep() { return cat().limit ? cat().limit : cfg.limit; }
+    S profileRoot() {
+        return cat().active.empty() ? remoteCat() : join(join(remoteCat(), "_game/profiles"), cat().active);
+    }
+    void focusHome(int index);
+    void shift(int rows);
+    void paint();
+    void serviceButton(int index);
+    void regularTarget(const S&);
+
     std::vector<Entry> local, cloud, archives;
     S ru(const char* r, const char* e) const { return cfg.russian ? r : e; }
     void go(Page page, int focus = 0) { view = {page, focus, 0}; }
@@ -88,12 +148,14 @@ class App {
 
   public:
     bool quit = false, dirty = true;
-    explicit App(S root = "sdmc:/switch/ForkCloud");
+    explicit App(S root = "sdmc:/switch/ChroNova");
     ~App();
     void start();
     void render();
     void input(Input k);
     void touch(int x, int y);
+    void swipe(int rows);
+    bool vibration() const { return cfg.vibrate; }
 #ifdef FC_TEST
     friend struct UITest;
 #endif
